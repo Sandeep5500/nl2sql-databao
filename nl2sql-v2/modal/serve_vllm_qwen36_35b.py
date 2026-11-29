@@ -35,7 +35,11 @@ SERVED_NAME = MODEL
 GPU = "H200"
 MAX_MODEL_LEN = 60_000
 PORT = 8000
-SCALEDOWN = 20 * 60
+# 2 min, not 20: the container bills while warm, and a 20-minute window after the
+# last request is ~$1.50 of pure idle on an H200 ($4.54/GPU-hour). The shards keep
+# the endpoint busy continuously during a lane, so a short window costs nothing in
+# reload churn -- it only trims the dead time once the lanes stop.
+SCALEDOWN = 2 * 60
 
 # A CUDA *devel* base, not debian_slim: this model is the Qwen3-Next hybrid
 # architecture, whose gated-delta-rule attention goes through FlashInfer, and
