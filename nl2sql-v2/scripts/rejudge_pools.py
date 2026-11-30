@@ -24,6 +24,16 @@ loose_json (GLM-4.7-Flash can leave the reason unquoted; the Qwen arms had 0-3 s
 A slow request is not given up (--timeout, 4 h): its retry would be a fresh draw, so giving up on slow
 ones keeps short reasoning over long. With 1800 s, 10-40% of JEV-27B System 2 draws were redrawn (Nov 15).
 
+Continuing a call instead of drawing it again (Nov 27). Drawing again only the calls that were cut off (by
+--max-tokens, or lost in flight to a preemption) keeps short reasoning over long, the same way. With
+--checkpoint S, System 2 calls are made as raw completions over the chat template's token ids (vLLM's
+/tokenize: the same prompt and sampling as the chat call), streamed, and every S seconds the text so far is
+appended to calls_<variant>.partial.jsonl. With --resume --extend-truncated, a call whose stored reply was cut
+off by a smaller --max-tokens, and a call lost in flight that left partial text, is continued from that text
+up to --max-tokens in total: the same draw, as a run with the larger budget and no losses would have made it.
+Such records have max_tokens (the budget), continued_from (tokens of the text continued) and capped (the
+model's context length cut the budget; such a call is not continued again).
+
 Other model families turn thinking on their own way: --chat-template-kwargs '{}' sends no
 enable_thinking (vLLM's mistral tokenizer mode), and --system-prompt-file sends a system message
 first (Magistral's reasoning prompt, SYSTEM_PROMPT.txt in its repo).
@@ -51,6 +61,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -149,7 +160,13 @@ def main():
     ap.add_argument("--workers", type=int, default=96)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--extend-truncated", action="store_true",
+                    help="with --resume, continue cut-off and lost calls up to --max-tokens (see the docstring)")
+    ap.add_argument("--checkpoint", type=float, default=0,
+                    help="seconds; > 0 streams raw completions and saves partial text this often (see the docstring)")
     ap.add_argument("--limit", type=int, help="only the first N pools (smoke test)")
+    ap.add_argument("--only-pairs", help="JSON lines {key, first, second}: judge only these ordered pairs "
+                    "(re-judging the pairs whose prompt a fix changed, Nov 26)")
     ap.add_argument("--dry-run", action="store_true", help="print one prompt per variant and exit")
     ap.add_argument("--count-only", action="store_true", help="print the number of calls left and exit")
     args = ap.parse_args()
@@ -203,6 +220,12 @@ def main():
     for k in keys:
         alive = [a for a, g in enumerate(ev[k]["groups"]) if g[0] > 0]
         pairs += [(k, a, b) for a in alive for b in alive if a != b]
+    if args.only_pairs:
+        only = {(r["key"], r["first"], r["second"]) for r in map(json.loads, open(args.only_pairs))}
+        missing = only - set(pairs)
+        if missing:
+            raise SystemExit(f"--only-pairs: {len(missing)} pairs not in the selected pools, e.g. {sorted(missing)[:3]}")
+        pairs = [p for p in pairs if p in only]
     if args.dry_run:
         shown = set()
         for k, a, b in pairs:  # one Spider2 and one BigQuery prompt per variant
@@ -214,7 +237,7 @@ def main():
         return
 
     os.makedirs(args.out_dir, exist_ok=True)
-    done = set()
+    done, last, partial = set(), {}, {}
     for v in variants:
         p = Path(args.out_dir) / f"calls_{v}.jsonl"
         if args.resume and p.exists():
@@ -224,24 +247,49 @@ def main():
                 except ValueError:  # a line cut off when a session was killed
                     continue
                 if not r.get("retry"):
-                    done.add((v, r["key"], r["first"], r["second"], r["sample"]))
+                    t = (v, r["key"], r["first"], r["second"], r["sample"])
+                    done.add(t)
+                    last[t] = r  # a continued call's record comes after the record it continues
+        p = Path(args.out_dir) / f"calls_{v}.partial.jsonl"
+        if args.resume and args.extend_truncated and p.exists():
+            for line in open(p):
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                t = (v, r["key"], r["first"], r["second"], r["sample"])
+                cur = partial.get(t, "")
+                if r["off"] <= len(cur):  # an attempt's first line has off 0 and its whole text so far
+                    partial[t] = cur[:r["off"]] + r["text"]
+    cont = {}  # call -> the text it continues
+    if args.extend_truncated:
+        for t, r in last.items():
+            if (r.get("truncated") and r.get("reasoning") and not r.get("capped") and not r.get("extend_failed")
+                    and (r.get("max_tokens") or r.get("completion_tokens") or 0) < args.max_tokens):
+                cont[t] = r["reasoning"]
+        for t, text in partial.items():
+            if t not in done and text:
+                cont[t] = text
     tasks = [(v, k, a, b, s) for s in range(args.samples) for v in variants for (k, a, b) in pairs
-             if (v, k, a, b, s) not in done]
+             if (v, k, a, b, s) not in done or (v, k, a, b, s) in cont]
+    tasks.sort(key=lambda t: t not in cont)  # continued calls first, the rest sample-major as before
     if args.count_only:
         print(len(tasks))
         return
     print(f"{len(keys)} pools, {len(pairs)} ordered pairs, {len(variants)} variants x {args.samples} samples: "
-          f"{len(tasks)} calls to make", flush=True)
+          f"{len(tasks)} calls to make, {sum(t in cont for t in tasks)} of them continued", flush=True)
     # build every question's context up front (DB schema reads are not thread-safe)
     for v, k in {(t[0], t[1]) for t in tasks}:
         ctx.get(k, ref[k], VARIANTS.get(v, {}).get("context"))
 
+    import httpx
     import openai
-    clients = []
+    clients, limits = [], []  # limits: each server's max_model_len, for the raw path's budget
     for e in args.judge_endpoint.split(","):  # a port taken by someone else's server must not take calls
         c = openai.OpenAI(base_url=e, api_key="EMPTY", timeout=args.timeout, max_retries=0)
         try:
-            served = [m.id for m in c.models.list().data]
+            models = [m.model_dump() for m in c.models.list().data]
+            served = [m["id"] for m in models]
         except Exception as ex:
             print(f"{e}: not answering ({str(ex)[:80]})", flush=True)
             continue
@@ -250,6 +298,7 @@ def main():
                 from judge_pairs import JevJudge
                 c = JevJudge(e, args.jev_dir, 40000)
             clients.append(c)
+            limits.append(next(m.get("max_model_len") for m in models if m["id"] == args.judge_model))
         else:
             print(f"{e}: serves {served}, not {args.judge_model}; skipped", flush=True)
     if not clients:
@@ -277,6 +326,81 @@ def main():
                 raise RuntimeError("all judge servers down for 2h")
             time.sleep(60)
 
+    def tokenize(client, body):
+        """Token ids from vLLM's /tokenize: chat-template messages, or plain text."""
+        r = httpx.post(str(client.base_url).rstrip("/").removesuffix("/v1") + "/tokenize",
+                       json={"model": args.judge_model, **body}, timeout=600)
+        r.raise_for_status()
+        return r.json()["tokens"]
+
+    def save_partial(t, st, text):
+        """Append the call's text so far: an attempt's first line has all of it (off 0), later lines what is new."""
+        off = st["saved"] or 0
+        if st["saved"] is not None and len(text) == off:
+            return
+        with lock:
+            partials[t[0]].write(json.dumps({"key": t[1], "first": t[2], "second": t[3], "sample": t[4],
+                                             "off": off, "text": text[off:]}) + "\n")
+            partials[t[0]].flush()
+        st["saved"] = len(text)
+
+    def complete_raw(client, lim, msgs, rec, st, t):
+        """One streamed raw completion that continues st["text"] (the call's text so far; "" for a new draw)."""
+        ids = tokenize(client, {"messages": msgs, "add_generation_prompt": True,
+                                **({"chat_template_kwargs": ctk} if ctk else {})})
+        pre = tokenize(client, {"prompt": st["text"], "add_special_tokens": False}) if st["text"] else []
+        budget = args.max_tokens - len(pre)
+        if lim and lim - len(ids) - len(pre) < budget:
+            budget = lim - len(ids) - len(pre)
+            rec["capped"] = True
+        rec["continued_from"] = len(pre)
+        out = {"text": st["text"], "finish": "length", "tokens": len(pre), "lp": []}
+        if budget <= 0:
+            return out
+        st["parts"], st["saved"], out["finish"] = [], None, None
+        toks, tops, used, last_cp = [], [], None, time.time()
+        stream = client.completions.create(
+            model=args.judge_model, prompt=ids + pre, max_tokens=budget, temperature=0.6, logprobs=5, stream=True,
+            stream_options={"include_usage": True}, extra_body={"skip_special_tokens": False})
+        for chunk in stream:
+            if getattr(chunk, "usage", None):
+                used = chunk.usage.completion_tokens
+            for ch in chunk.choices:
+                st["parts"].append(ch.text or "")
+                if ch.logprobs:
+                    toks += ch.logprobs.tokens or []
+                    tops += ch.logprobs.top_logprobs or []
+                if ch.finish_reason:
+                    out["finish"] = ch.finish_reason
+            if args.checkpoint and time.time() - last_cp >= args.checkpoint:
+                save_partial(t, st, st["text"] + "".join(st["parts"]))
+                last_cp = time.time()
+        out["text"] = st["text"] + "".join(st["parts"])
+        out["tokens"] = len(pre) + (used if used is not None else len(toks))
+        out["lp"] = list(zip(toks, tops))
+        return out
+
+    def generate(i, msgs, rec, st, t):
+        """complete_raw over the servers as request(); after a failure the same draw goes on from what arrived."""
+        deadline = time.time() + 7200
+        while True:
+            for j in range(len(clients)):
+                n = (i + j) % len(clients)
+                try:
+                    return complete_raw(clients[n], limits[n], msgs, rec, st, t)
+                except openai.APITimeoutError:
+                    rec["timeouts"] += 1
+                except (openai.APIConnectionError, openai.InternalServerError, httpx.TransportError):
+                    pass
+                except httpx.HTTPStatusError as e:
+                    if e.response.status_code < 500:
+                        raise
+                st["text"] += "".join(st.get("parts", []))
+                st["parts"] = []
+            if time.time() > deadline:
+                raise RuntimeError("all judge servers down for 2h")
+            time.sleep(60)
+
     def decide(i, state):
         """JEV's [P(A), P(B)]; moves to the next server on connection errors, waits up to 2h when all are down."""
         import httpx
@@ -296,24 +420,41 @@ def main():
         rec = {"key": k, "first": a, "second": b, "sample": s, "variant": v, "verdict": None, "p_first": None,
                "reason": "", "reasoning": "", "completion_tokens": None, "truncated": False, "error": "",
                "retry": False, "timeouts": 0}
+        prefix = cont.get((v, k, a, b, s))
         with lock:  # a call with two starts was lost in flight (preemption, restart) and drawn again
             starts[v].write(json.dumps({"key": k, "first": a, "second": b, "sample": s, "t": round(time.time()),
                                         "job": os.environ.get("SLURM_JOB_ID", ""),
-                                        "restart": os.environ.get("SLURM_RESTART_COUNT", "0")}) + "\n")
+                                        "restart": os.environ.get("SLURM_RESTART_COUNT", "0"),
+                                        "continue": len(prefix or "")}) + "\n")
             starts[v].flush()
         try:
             if args.jev_dir:
                 p = decide(i, prompt_for(v, k, a, b))
                 rec.update(verdict="AB"[p[1] > p[0]], p_first=p[0])
                 return rec
-            resp = request(i, prompt_for(v, k, a, b), rec)
-            ch = resp.choices[0]
-            extra = ch.message.model_dump()
-            rec["reasoning"] = (getattr(ch.message, "reasoning", None) or extra.get("reasoning")
-                                or extra.get("reasoning_content") or "")
-            rec["completion_tokens"] = resp.usage.completion_tokens if resp.usage else None
-            rec["truncated"] = ch.finish_reason == "length"
-            text = re.sub(r"<think>.*?</think>", "", ch.message.content or "", flags=re.DOTALL)
+            if prefix is not None or args.checkpoint:  # raw path (docstring): reasoning, then </think>, the reply
+                rec["max_tokens"] = args.max_tokens
+                out = generate(i, system + [{"role": "user", "content": prompt_for(v, k, a, b)}], rec,
+                               {"text": prefix or "", "parts": [], "saved": None}, (v, k, a, b, s))
+                reasoning, sep, reply = out["text"].partition("</think>")
+                rec["reasoning"] = reasoning
+                rec["completion_tokens"] = out["tokens"]
+                rec["truncated"] = out["finish"] == "length"
+                for special in ("<|im_end|>", "<|endoftext|>"):
+                    reply = reply.replace(special, "")
+                lp = SimpleNamespace(content=[SimpleNamespace(token=tok, top_logprobs=[
+                    SimpleNamespace(token=x, logprob=y) for x, y in (top or {}).items()]) for tok, top in out["lp"]])
+                content = reply
+            else:
+                resp = request(i, prompt_for(v, k, a, b), rec)
+                ch = resp.choices[0]
+                extra = ch.message.model_dump()
+                rec["reasoning"] = (getattr(ch.message, "reasoning", None) or extra.get("reasoning")
+                                    or extra.get("reasoning_content") or "")
+                rec["completion_tokens"] = resp.usage.completion_tokens if resp.usage else None
+                rec["truncated"] = ch.finish_reason == "length"
+                lp, content = ch.logprobs, ch.message.content
+            text = re.sub(r"<think>.*?</think>", "", content or "", flags=re.DOTALL)
             m = re.search(r"\{.*\}", text, re.DOTALL)
             if not m:
                 raise ValueError(f"no JSON in reply: {text[-120:]!r}")
@@ -328,15 +469,18 @@ def main():
             verdict = str(data.get("winner", "")).strip().upper()
             if verdict not in ("A", "B"):
                 raise ValueError(f"invalid verdict {verdict!r}")
-            rec.update(verdict=verdict, p_first=winner_prob(ch.logprobs, ("A", "B")),
+            rec.update(verdict=verdict, p_first=winner_prob(lp, ("A", "B")),
                        reason=str(data.get("reason", ""))[:500])
         except Exception as e:
             rec["error"] = str(e)[:200]
             rec["retry"] = isinstance(e, RuntimeError)  # all servers down: make the call again later
+            if prefix is not None and not rec["retry"] and not rec["reasoning"]:
+                rec["extend_failed"] = True  # the continuation itself failed (bad request): not tried again
         return rec
 
     outs = {v: open(Path(args.out_dir) / f"calls_{v}.jsonl", "a") for v in variants}
     starts = {v: open(Path(args.out_dir) / f"calls_{v}.starts.jsonl", "a") for v in variants}
+    partials = {v: open(Path(args.out_dir) / f"calls_{v}.partial.jsonl", "a") for v in variants} if args.checkpoint else {}
     lock = threading.Lock()
     t0 = time.time()
     with ThreadPoolExecutor(args.workers) as ex:
@@ -348,7 +492,7 @@ def main():
                 outs[r["variant"]].flush()
             if n % 200 == 0:
                 print(f"{n}/{len(tasks)} calls, {(time.time() - t0) / 60:.0f} min", flush=True)
-    for f in list(outs.values()) + list(starts.values()):
+    for f in list(outs.values()) + list(starts.values()) + list(partials.values()):
         f.close()
 
 

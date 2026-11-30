@@ -19,6 +19,10 @@
 # EVALSET, COMPARISONS, BQ_POOLS, BQ_REF_PREFIX, BQ_BASE and BQ_QUESTIONS point the job at another eval set
 # (the full BigQuery pass@4, Nov 17); REF_PREFIX at other Spider2 reference pools (q36e/q36x, Nov 18:
 # groups/sp, from runset_pools.slurm).
+# INSTALL=<dir> copies ~/judge-code-staging/<dir>/*.py into judge-code before anything runs (the old files kept
+# once as *.bak_<dir>). S2_EXTRA adds rejudge_pools.py flags to stage 2, e.g. "--extend-truncated --checkpoint 30"
+# with a larger S2_MAX_TOKENS: cut-off calls and calls lost to a preemption are continued from their text, not
+# drawn again (Nov 27; see rejudge_pools.py).
 #
 #   sbatch ~/slurm/jev_variants.slurm                                                   (lilab)
 #   sbatch --partition=preempt --qos=preempt_qos \
@@ -28,7 +32,7 @@
 #SBATCH --partition=lilab
 #SBATCH --qos=lilab_qos
 #SBATCH --gres=gpu:2
-#SBATCH --exclude=babel-w9-28,babel-u9-20,babel-q5-32,babel-o5-20,babel-p5-16
+#SBATCH --exclude=babel-w9-28,babel-u9-20,babel-q5-32,babel-o5-20,babel-p5-16,babel-m5-32,babel-x5-24
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=96G
 #SBATCH --time=2-00:00:00
@@ -84,6 +88,15 @@ if ! serve --enable-prefix-caching --mamba-cache-mode align; then
 fi
 echo "JEV up $(date -Is)"
 
+if [ -n "${INSTALL:-}" ]; then
+    C=$U/judge-code/nl2sql-v2/scripts
+    for s in ~/judge-code-staging/$INSTALL/*.py; do
+        f=$(basename "$s")
+        [ -e "$C/$f" ] && [ ! -e "$C/$f.bak_$INSTALL" ] && cp -p "$C/$f" "$C/$f.bak_$INSTALL"
+        cp "$s" "$C/$f.tmp.$$" && mv -f "$C/$f.tmp.$$" "$C/$f" || { echo "install failed"; exit 1; }
+        md5sum "$C/$f"
+    done
+fi
 cd "$U/judge-code/nl2sql-v2"
 # smoke: System 1 must pick the obvious answer confidently and the same twice; System 2 must think, then reply
 "$PY" - "$PORT" "$JD" "$REPO" <<'EOF' || { echo "smoke failed"; exit 1; }
@@ -128,12 +141,17 @@ run() {  # $1: stage name, then rejudge_pools.py arguments; repeated while serve
         [ "${left:-1}" = 0 ] && return 0
         kill -0 $VLLM_PID 2>/dev/null || { echo "vLLM died"; tail -30 "$LOG/vllm_$SLURM_JOB_ID.log"; exit 1; }
     done
+    unfinished=1
 }
+unfinished=0
 for st in "${STAGES[@]}"; do
     case $st in
         1) run system1 --variants jev,jev_cmp --jev-dir "$JD" --judge-model jev-decision ;;
         2) run "system2_${S2_VARIANTS//,/_}" --variants "$S2_VARIANTS" --samples "$S2_SAMPLES" \
-               --judge-model "$REPO" --max-tokens "$S2_MAX_TOKENS" --workers 128 ;;
+               --judge-model "$REPO" --max-tokens "$S2_MAX_TOKENS" --workers 128 ${S2_EXTRA:-} ;;
     esac
 done
+# Finished jobs were marked PREEMPTED in the second they exited and requeued (Nov 28-29), then restarted only to
+# find nothing left; a job with no calls left turns its requeue off. With calls left, a requeue retries them.
+[ $unfinished = 0 ] && scontrol update JobId="$SLURM_JOB_ID" Requeue=0
 echo "exit 0 end=$(date -Is)"

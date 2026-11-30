@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Selection-eval set for Spider2 run sets added after the Nov 12 eval set (Nov 18: Sandeep's q36e and
-q36x). Pools are built as `selection_eval.py build` builds them, from group-only reference pools
+q36x; Nov 26: q36ex8, their 8 lanes pooled as one pass@8 run set). Pools are built as `selection_eval.py build` builds them, from group-only reference pools
 (judge_pools.py --no-judge), and each is put in the design or test half of an existing eval set by its
 database, so the halves mean what they meant in the Nov 12 split. Spider2 only; rejudge_pools.py and
 `selection_eval.py score` read the output like any eval set.
@@ -56,7 +56,8 @@ def main():
                 db = qdb[it["instance_id"]]
                 pools[k] = {"bench": "spider2", "iid": it["instance_id"], "runset": rs, "db": db,
                             "half": half[db], "stratum": s, "ncorr": ncorr, "groups": groups,
-                            "sig": signature(it), "contains": it.get("contains", [])}
+                            "sig": signature(it), "contains": it.get("contains", []),
+                            "nlanes": len(it["lanes"])}
                 recorded = sum(l["recorded_score"] for l in it["lanes"])
                 if recorded != ncorr:
                     label_diff.append((k, recorded, ncorr, [l["error"][:60] for l in it["lanes"] if l["error"]]))
@@ -73,7 +74,8 @@ def main():
         es = [e for e in pools.values() if e["runset"] == rs]
         pairs = sum(len([g for g in e["groups"] if g[0] > 0]) * (len([g for g in e["groups"] if g[0] > 0]) - 1)
                     for e in es if e["stratum"] in ("contested", "easy"))
-        print(f"  {rs:6s} pass@1 {sum(sum(g[0] * g[1] for g in e['groups']) for e in es) / 4:.2f}, pass@4 "
+        nl = es[0]["nlanes"]   # a run set's pools all have its lane count (judge_pools.py reads every lane)
+        print(f"  {rs:6s} pass@1 {sum(sum(g[0] * g[1] for g in e['groups']) for e in es) / nl:.2f}, pass@{nl} "
               f"{sum(e['ncorr'] > 0 for e in es)}, ordered pairs in mixed pools {pairs}")
     print(f"label check: {len(label_diff)} pools where correct lanes in groups differ from the recorded scores")
     for k, rec, got, errs in label_diff:

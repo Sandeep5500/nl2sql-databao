@@ -1,4 +1,4 @@
-# Judge and answer selection: results, Oct 23 – Nov 18 2026
+# Judge and answer selection: results, Oct 23 – Nov 26 2026
 
 What was built and measured for the pairwise judge that picks one of the agent's 4 candidate answers.
 All numbers are measured unless marked *(estimate)*. Overview of the deployed judge: [judge.md](judge.md).
@@ -778,7 +778,7 @@ Outputs and the running log: `results/bq17/improve/` (`RESULTS.md`).
 
 The plan, with its gates and two amendments, was written before the calls it covers:
 [bq_judge_improvement_plan.md](bq_judge_improvement_plan.md), "Round 2". Outputs and scripts:
-`results/bq17/anatomy/pool_losses.py`; `results/bq17/improve/` (`fetch_r2.sh`, `score_r2.py`,
+`nl2sql-v2/scripts/judge_scoring/pool_losses.py`; `results/bq17/improve/` (`fetch_r2.sh`, `score_r2.py`,
 `score_16k.py`, `score_rerun.py`, `r2_movers.py`, `r2_16k_calls.py`, `RESULTS.md`).
 
 - **Where both judges lose, question by question** (bq17's 65 mixed pools; the 35B with both runs pooled,
@@ -1004,7 +1004,921 @@ The fresh AWQ draw on bq17 came out low, and against every AWQ sample (12 per pa
 against 24); elsewhere the two are alike, and neither session was preempted. Production stays on the AWQ 35B, which
 needs one GPU per server instead of two.
 
-## 15. Where things are
+## 15. Pass@8: eight runs per question (Nov 26)
+
+**Question.** With 8 runs per question instead of 4, more questions have a right answer somewhere, but the judge
+also has to beat more wrong answers. Does the judge turn the extra runs into correct picks, and where does it go
+wrong?
+
+**Setup.** The production judge from §14, unchanged: the 35B AWQ with thinking, `diff_cmp`, 8,192 tokens, temperature
+0.6, every ordered pair asked twice, superset rule (`35B_dc@U@V2`). Selection works as with 4 runs. Runs with equal
+results form one answer, and every pair of answers is judged in both orders. An answer scores (its runs − 1), plus,
+for each rival, the rival's runs times the share of calls it wins. The top score wins (ties: more runs, then lower
+index), and then the superset rule applies. With 8 runs a question can have up to 28 answer pairs instead of 6. For
+evaluation we collect 4 samples per ordered pair (production asks twice) and report exp1, the exact expected accuracy
+over draws of the production votes.
+
+| run set | runs | judge calls | status |
+|---|---|---|---|
+| SQLite `q36ex8` | q36e + q36x (Sandeep, Nov 13; one configuration run twice) | 4,488 (1,122 ordered pairs) | done (Nov 26, Babel preempt; one preemption, resumed) |
+| SQLite `q36fe8` | q36e + q36f (Julie, Nov 25: the presentation-loss arm; 58.3% pass@1 under the official scorer) | 4,656 (1,164 ordered pairs) | done (Nov 26; the unread test set of the plan below) |
+| BigQuery `bigquery_pass8` | 8 lanes (Rohini, Nov 24; the bq17 configuration) | 6,536 (1,634 ordered pairs) | done (Nov 26) |
+
+Lanes 0–3 are q36e in both SQLite sets. A 4-run score is computed from the 8-run pool's own samples
+(`subpool_scores.py`). This is exact, because every pair among the 4 runs' answers is judged in the 8-run pool. Julie's
+q36f has no answer for local356 in any lane (134 episodes per lane), so the pool counts it as no answer, as her own
+scoring does. About 1% of calls ended without a verdict on both finished or near-finished runs, as before.
+
+### SQLite q36ex8: results
+
+| correct of 135 | pass@1 | majority | **production** | one call per pair | pass@K |
+|---|---|---|---|---|---|
+| 8 runs (q36e + q36x) | 70.3 (52.0%) | 80.7 (59.8%) | **86.0 (63.7%)** | 84.0 | 98 (72.6%) |
+| q36e, 4 runs (Nov 19 samples) | 72.5 | 78.5 | 83.4 (61.8%) | 83.4 | 92 |
+| q36x, 4 runs (Nov 19 samples) | 67.5 | 75.2 | 85.1 (63.0%) | 83.1 | 91 |
+| mean of the 70 four-run subsets (same samples) | 70.2 | 76.3 | 84.0 (62.2%) | 82.2 | 92.2 |
+
+8 runs minus 4, production rule, paired by question (95% bootstrap):
+- against the mean four-run subset from the same samples: +2.0 [−0.8, +4.9];
+- against q36e and q36x from the Nov 19 samples: +2.6 [−2.5, +7.9] and +0.9 [−4.4, +6.0].
+
+The gain is not resolved. The extra runs add 6 reachable questions (92 → 98), but the judge converts only about 2 of
+them, while the deployed calls grow from 1,443 to 4,676 per 135 questions.
+
+**Selection rules (`rules8.py`, offline from the same samples; calls counted as the deployed pipeline makes them).**
+
+| rule | correct of 135 | calls per question |
+|---|---|---|
+| majority vote, no judge | 80.7 | 0 |
+| production | 86.0 | 34.6 |
+| ask once (one call per ordered pair, superset rule kept) | 85.9 | 17.3 |
+| production without the superset rule | 84.1 | 34.6 |
+| unweighted (each answer counts once; runs only break ties) | 86.4 | 34.6 |
+| only the 2 / 3 / 4 answers most runs gave | 83.1 / 83.5 / 83.7 | 3.6 / 9.2 / 16.0 |
+| skip the judge when ≥5 / ≥7 runs agree | 85.3 / 85.4 | 31.3 / 34.2 |
+| production on 6 / 4 / 2 of the 8 runs (mean over subsets) | 85.0 / 84.0 / 79.9 | 21.6 / 10.7 / 2.6 |
+
+Asking once costs 0.1 and halves the calls. The superset rule is worth +1.9. Keeping only the most common answers loses
+2.3–2.9; on bq17 the top-3 version had gained +2.6, and that hint does not hold here. Skipping the judge when most runs
+agree also loses. These are what-ifs on one sample set, not tests.
+
+### SQLite q36ex8: where the judge goes wrong
+
+Method:
+- `anatomy8.py` computes counterfactuals, run patterns and pair features over all 272 right-vs-wrong pairs.
+- Five Claude readers then read the 55 pairs the judge leans wrong on or splits (P(right) ≤ 0.5; 28 questions),
+  following a fixed brief (`READER_BRIEF.md`) and running no SQL.
+- Each question has one packet: the question, the reference document, the gold files and scorer settings, known label
+  issues, both candidates' SQL and previews, the comparison the judge saw, and judge samples choosing each side.
+- Official labels throughout.
+
+**The loss.**
+- The judge gets 55.0 of the 67 mixed pools: 6.8 of 14 contested and 48.2 of 53 easy.
+- It wins where a wrong answer has more runs. It rescues 3.6 of the 7 pools with a single right run, and all 3 pools
+  where 3–4 right runs are outnumbered.
+- It loses 4.1 where 5–7 runs agree on the right answer: 34.9 of 39, against 39 for majority vote. Four questions are
+  overturned almost every time: local041, local049, local170, local275. The judge is still +5.3 over majority overall.
+- Removing order effects changes nothing on average (54.7). Fixing only the 15 always-wrong pairs adds +4.0, and fixing
+  every pair it leans wrong on or splits adds +11.0.
+
+**Causes** (readers' main cause per pair; joint = picks gained if every pair in the group were always right):
+
+| cause | pairs (questions) | joint picks |
+|---|---|---|
+| misread what is in its inputs | 12 (10) | **4.6** |
+| gold label doubtful or an artifact | 14 (5) | 2.4 |
+| held a hard-coded value or SQL style against the right answer | 17 (8) | 1.0 |
+| gold format convention (rounding) | 2 (2) | 1.0 |
+| needs data it cannot see | 3 (3) | 0.9 |
+| penalised extra columns | 7 (6) | 0.0 (the superset rule already fixes these) |
+
+Decidable from the judge's own inputs: 19 pairs (4.6 picks). Fix would help other questions too: 40 pairs (7.6).
+
+**Habits.**
+1. **It judges the SQL before asking why the results differ.** It praises "robust", "cleaner" or "deterministic" SQL
+   and misses result differences that are in plain view:
+   - local360: an inner join drops sessions with zero events, so the minimum is 2. The right answer's preview shows a
+     count of 0.
+   - local170: the wrong query never requires a female cohort, so it admits 3 extra states. The judge blamed the right
+     query's `term_number = 0`.
+   - local201: the anagram search keeps only words starting with "r" before grouping, so 9 of 10 words differ.
+   - local330: the wrong answer splits `/detail` 8 and `/detail/` 7 into two rows. The judge called merging them
+     "unwarranted".
+   - local275: the wrong answer's own flag column says NO in every visible row.
+2. **Hard-coding and generality bias** appears in 17 pairs but costs 1.0, because the right answer usually wins the
+   round-robin anyway. The exception is local049: all 8 samples rejected `industry = 'Fintech'` without checking that
+   it is the top industry.
+3. **Format.** In local041 all 8 samples chose 78.1 over 78.1473, though the question asks for no rounding. Some said
+   the rounded answer has "no unnecessary extra columns", against the prompt's own rule.
+4. **Position.** P(right) is 0.84 with the right answer shown first and 0.77 shown second. Five pairs (local141,
+   local060, local056, local029, local297) always go to the first-shown answer. Over both orders this cancels on
+   average.
+5. **Labels.**
+   - local220 (6 pairs): the same players and counts, failing only on a free-text label (`highest_wins` against the
+     gold's spellings).
+   - local130: the answer lacks a Grade column the question does not ask for, but the scorer needs.
+   - local029: an open GitHub issue reports this gold as wrong.
+   - local056: signed against absolute change; both are fair readings.
+   - local008: career against single-season totals.
+
+**Tooling.** Readers flagged the computed comparison in 26 of 55 pairs:
+- rows keyed on a value column (local141, local156);
+- differently named columns left unpaired (local075, where 711 against 0 was never shown side by side; local330,
+  "No columns could be paired");
+- months written `2020-01` against `2020-01-01`, giving 0 shared keys (local074);
+- an absolute tolerance of 0.01, too loose for shares (local060);
+- 0 treated as equal to an empty string (local360);
+- noise lines on single-row results (local020).
+
+There is also a pool-building bug. When a submitted run joins a group first formed by a fallback run, the group's SQL
+is replaced but its preview is not (`judge_pools.py:133`, `bq_judge_pools.py:214`). The judge then sees one run's SQL
+with another run's output. This hit 4 of 556 groups (local007, local066, local098, local354) and is not fixed yet.
+
+**Against earlier analyses.** It is the same main habit as Nov 14 (§9, where 20 of 29 misses were general habits:
+SQL looks over results). Unlike BigQuery on Nov 18 (§11), where about half the loss was label problems, misreads
+dominate here (4.6 of 11) and labels are a smaller share (2.4).
+
+### BigQuery bigquery_pass8: results
+
+204 pools: contested 22, easy 58, all correct 56, none correct 68. 55 questions are right in all 8 runs. The 8 lanes
+are independent: identical SQL between two lanes occurs on only 1–7 of 204 questions. Judged Nov 26 on Babel preempt
+(6,536 calls, 1.4% without a verdict, no client timeouts). The job was preempted after the last call, and the requeued
+copy was cancelled. Official labels only: our audit's corrected labels (§14) cover the bq17 answers, not these runs.
+
+| correct of 204 | pass@1 | majority | **production** | one call per pair | pass@K |
+|---|---|---|---|---|---|
+| 8 runs | 98.5 (48.3%) | 110.2 (54.0%) | **116.1 (56.9%)** | 116.0 | 136 (66.7%) |
+| lanes 1–4 | 96.5 | 102.0 | 109.9 | 109.4 | 124 |
+| lanes 5–8 | 100.5 | 108.3 | 115.5 | 115.9 | 125 |
+| mean of the 70 four-run subsets (same samples) | 98.5 | 104.5 | 113.9 (55.8%) | 113.4 | 126.3 |
+| bq17 (Nov 17, a different 4-run draw of the same configuration; §14) | 98.0 | 105.2 | 114.2 (56.0%) | 112.6 | 129 |
+
+8 runs minus the mean four-run subset, production, paired by question (95% bootstrap): +2.1 [−1.4, +5.8]. With one
+call per pair: +2.6 [−0.7, +6.1]. Neither is resolved, and the size matches SQLite (+2.0). The two halves of this
+run differ by 5.6 under the same judge (109.9 against 115.5), which shows how much one 4-run draw moves. The extra
+runs add about 10 reachable questions (126.3 → 136), and the judge converts about 2.
+
+**Selection rules (`rules8.py`).**
+
+| rule | correct of 204 | calls per question |
+|---|---|---|
+| majority vote, no judge | 110.2 | 0 |
+| production | 116.1 | 36.2 |
+| ask once | 116.0 | 18.1 |
+| production without the superset rule | 116.1 | 36.2 |
+| unweighted | 116.2 | 36.2 |
+| only the 2 / 3 / 4 answers most runs gave | 114.8 / 113.9 / 114.5 | 3.5 / 9.4 / 15.8 |
+| skip the judge when ≥5 / ≥7 runs agree | 114.9 / 116.3 | 33.2 / 35.9 |
+| production on 6 / 4 / 2 of the 8 runs (mean over subsets) | 115.7 / 113.9 / 108.3 | 22.1 / 10.7 / 2.5 |
+
+The pattern is the same as SQLite. Asking once is free (−0.1) and halves the calls; pruning to the most common answers
+loses (−1.3 to −2.2). Here the superset rule does nothing, because only 3 right-vs-wrong pairs have one result
+containing the other.
+
+**Where the judge loses (`anatomy8.py`, before the readers).**
+- The judge gets 60.1 of the 80 mixed pools: 11.2 of 22 contested and 48.8 of 58 easy.
+- Removing order effects or inconsistency changes nothing on average (59.7, 60.0). Fixing the 29 always-wrong pairs
+  adds +6.9, and fixing every pair it leans wrong on or splits (85 pairs, 37 questions) adds +19.9.
+- As on SQLite, it rescues pools where a wrong answer has more runs: 5.2 of 12 with a single right run, 4.1 of 5 with
+  two.
+- It overturns right majorities: 4.8 lost where 5–7 runs agree on the right answer (35.2 of 40), and 3.3 where 3–4 do
+  (7.7 of 11). It is still +5.9 over majority overall.
+- bq391 and ga012 (6–7 right runs) are lost every time. bq053 alone has 6 wrong-leaning pairs, worth 2.6 picks.
+- P(right) is 0.80 with the right answer shown first and 0.76 shown second.
+
+### BigQuery bigquery_pass8: where the judge goes wrong
+
+Seven Claude readers read the 85 pairs the judge leans wrong on or splits (37 questions). The method is as for
+SQLite, and the packets also carry our Nov 19–20 audit verdict for each question.
+
+| cause | pairs (questions) | joint picks |
+|---|---|---|
+| **gold label doubtful or an artifact** | 38 (19) | **9.5** |
+| misread what is in its inputs | 33 (16) | 7.2 |
+| needs data it cannot see | 2 (2) | 1.1 |
+| held a hard-coded value or SQL style against the right answer | 11 (7) | 1.0 |
+| penalised extra columns | 1 (1) | 0.0 |
+
+All 85 fixed together give +19.7. Decidable from the judge's inputs: 25 pairs (4.7 picks), partly 31 (8.8), not 29
+(6.9). As on Nov 18 (§11, about half of 16.7), **about half of the judge's BigQuery loss is label problems**, which no
+judge should be expected to fix.
+
+**Labels.**
+- bq055 (5 pairs): the gold files accept only certain combinations of sign, scale and rounding, so answers with the
+  right races and values fail.
+- bq308 (5 pairs): the one-second boundary, which the audit counts as a second fair reading.
+- bq366 (4 pairs): a per-period threshold that the gold SQL itself uses.
+- bq208 (3 pairs): stations with zero observations, which the question allows.
+- bq053 (3 pairs): sign flips, where both readings are fair.
+- bq035: the "wrong" answer is the gold SQL's own distance call. It fails because the two gold files use different
+  Earth radii.
+- bq419: the gold pools state labels, and the officially wrong answer is closer to right.
+- Also bq161, ga019, bq393, bq397, bq278, bq103, bq220, bq461, bq002, bq047, bq186, bq023.
+
+**Misreads in plain view.**
+- bq137: every zip's population is doubled, because the wrong answers add the age-bracket rows to the all-ages rows.
+  In one pair the comparison showed exactly 2x on 6 of 6 zips, and the judge called the right answer "halving" the
+  totals.
+- bq053: an inner join drops a colour and turns another negative.
+- bq391: a filter on "active" that the question never asks for (P(right) 0.00).
+- bq079: it accepted 323M timberland acres for Georgia, a state of about 37M acres.
+- bq045: a join on `usaf` alone counts days twice.
+- bq102: a check looks only at the first element of an array.
+- bq356: it rewarded an unrequested exclusion of placeholder station IDs.
+- bq424 (6 pairs): it read the World Bank code for repayments as debt owed, and never picked the right answer when it
+  was shown second. The right side passes only through gold file d.
+
+**Style.**
+- bq113: it rejected a hard-coded county that the other candidate's own ranking puts first with identical numbers.
+- ga012: the hard-coded answer matched on all 13 shared rows.
+- bq124: it praised a "precise" code that means chronic sinusitis, not diabetes.
+
+**The common habit.** As on SQLite, the judge argues from how careful the SQL looks (safeguards, "canonical" tables,
+narrowing filters described as "more thorough") and does not trace differences in values or row counts back to
+their cause. It also reads the row count in whichever direction suits the answer it already prefers.
+
+**Tooling.** Readers flagged the comparison or the inputs in 41 of 85 pairs:
+- a key on the wrong column (polygon, median income);
+- exact string keys: long against short country names, trailing spaces, "Black" against "Black or African American";
+- previews sorted differently, leaving 0 shared keys;
+- an absolute tolerance that hides real differences (0.0907 against 0.1003 reported equal) and misses ×100 scale;
+- partial stored outputs (bq186: 12 of 37 rows);
+- a count column paired with a rank column;
+- a schema shown to the judge that apparently omitted a needed table (bq102, bq066).
+
+### SQLite q36fe8: Julie's scorer change
+
+The q36fe8 pools re-execute every run's SQL and score it with the official scorer (absolute tolerance 0.01), like
+every other set here. Julie's branch (`dev-juliep2`) adds a relative tolerance of 1e-6 to `nl2sql/eval.py`. In
+local299, her four runs return 286194.367 against the gold's 286194.267, which is right under her scorer and wrong
+under the official one.
+
+| q36f, out of 135 | pass@1 | pass@4 |
+|---|---|---|
+| recorded (her scorer) | 79.75 (59.1%) | 100 |
+| official scorer | 78.75 (58.3%) | 99 |
+
+Under the official scorer, q36f against q36e is +6.25 questions, not +7.25. The q36e scores do not change. The q36fe8
+eval set: 135 pools (contested 15, easy 60, all correct 32, none correct 28), pass@1 75.6, pass@8 107, and 1,164
+ordered pairs in mixed pools (4,656 calls).
+
+### SQLite q36fe8: results
+
+Scored after the plan below was written and before anyone read its judge errors (`nl2sql-v2/scripts/judge_scoring/score_pass8f.sh`,
+`test4_headstart.py`). 29 of 4,656 calls (0.6%) ended without a verdict. The 4-run rows are the lanes 0–3 (q36e)
+and 4–7 (Julie's q36f) sub-pools, scored from the same samples.
+
+| correct of 135 | pass@1 | majority | production to Nov 26 (`@U@V2`) | ask once (`@U`) | **from Nov 26** | pass@K |
+|---|---|---|---|---|---|---|
+| all 8 runs | 75.6 | 85.8 | 87.4 (64.7%) | 88.2 | **89.2 (66.1%)** (ask once, head start ×2) | 107 |
+| Julie's q36f, 4 runs | 78.8 | 84.5 | 88.4 (65.5%) | 89.8 | **89.7 (66.4%)** (ask twice, head start ×2) | 99 |
+| q36e, 4 runs | 72.5 | 78.5 | 82.2 | 83.3 | **85.0** | 92 |
+| mean of the 70 four-run subsets | 75.6 | 81.5 | 87.1 | 87.8 | 88.1 | 99.6 |
+
+- **Julie's 4 runs alone are as good as all 8.** Adding the 4 q36e runs gives −1.0 [−7.4, +5.3] under the old rule
+  and −0.5 under the new one. Her runs reach 99 questions; the 8 together reach 107, but the judge does not convert
+  the extra 8.
+- **8 runs against a random 4 of them:** +0.3 [−2.4, +3.1] (old rule). The gain from more runs seen on q36ex8 (+2.0)
+  and bigquery_pass8 (+2.1) does not appear here.
+- **Old production rule against the old deployed code.** `select_answer.py` used plain win counts until Nov 26
+  (each answer counted once, run counts only breaking ties; the "unweighted" rows in the rules tables). On q36fe8 that
+  scores 86.6, against 87.4 for the run-weighted rule we scored as production. On the other sets the two differ by
+  under 0.6. Both are replaced by the rule below.
+
+### End to end: why the judge does not do better (five read sets)
+
+Offline, from samples already collected (`nl2sql-v2/scripts/judge_scoring/e2e8.py`; Monte Carlo over vote draws, which reproduces
+exp1 to 0.1). The sets are q36ex8, bigquery_pass8, bq17, and q36e and q36x (Nov 19 samples); q36fe8 is left out as
+the test set. Production rule throughout.
+
+| set | questions | no right answer | all right | mixed | judge right in mixed | majority | judge | best possible |
+|---|---|---|---|---|---|---|---|---|
+| SQLite q36ex8 (8 runs) | 135 | 37 | 31 | 67 | 55.0 | 80.7 | 86.0 | 98 |
+| BigQuery pass8 (8 runs) | 204 | 68 | 56 | 80 | 60.0 | 110.2 | 116.1 | 136 |
+| BigQuery bq17 (4 runs) | 204 | 75 | 64 | 65 | 49.0 | 105.2 | 113.1 | 129 |
+| SQLite q36e (4 runs) | 135 | 43 | 45 | 47 | 38.4 | 78.5 | 83.4 | 92 |
+| SQLite q36x (4 runs) | 135 | 44 | 41 | 50 | 44.1 | 75.2 | 85.1 | 91 |
+
+1. **Most questions are lost before the judge.** 27–37% of questions have no right answer in any run; the judge loses
+   another 4–10%.
+2. **The judge captures about a quarter to a third of the room above majority vote**: 31%, 23%, 33%, 36% and 63%.
+   With 8 runs it captures a smaller share than with 4.
+3. **Per comparison it is right 75–84% of the time.** This changes little with the number of distinct answers in the
+   pool: on SQLite 0.84 with 2–3 answers and 0.76–0.82 with 4 or more; on BigQuery 0.67–0.84 with no trend.
+4. **Its errors are confident.**
+   - Every call has a token confidence of at least 0.99, right or wrong. The AUROC of that confidence for telling its
+     right calls from its wrong ones is 0.51–0.66, so there is no signal for when to distrust it.
+   - 35–50% of the loss comes from comparisons it gets wrong in every sample (4.4 of 12.0, 7.8 of 20.0, 4.5 of 16.0,
+     3.5 of 8.6, 3.0 of 5.9). Asking more times cannot fix these.
+5. **Overturning the majority is where it earns its keep.** In the pools where it picks against the largest answer,
+   it is right more often than the largest answer would have been: 26.5 against 19.5, 40.1 against 33.1, 25.4 against
+   18.3, 14.1 against 8.7, and 16.4 against 7.3. A rule that limits overturns gives this back.
+6. **Combining the same votes differently does not help.**
+
+   | rule (against production) | q36ex8 | bigquery_pass8 | bq17 | q36e | q36x |
+   |---|---|---|---|---|---|
+   | hard pairwise wins (Copeland) | −0.1 | −0.1 | −0.7 | +0.3 | −0.8 |
+   | Condorcet winner, else majority | +0.7 | −2.1 | −1.3 | −0.4 | −2.4 |
+   | majority unless beaten (combined vote ≥ 0.75) | −3.9 | −1.3 | +0.8 | −0.8 | −2.4 |
+   | majority unless beaten in every call | −3.2 | +0.2 | +0.8 | +0.5 | −2.6 |
+   | head start × 0.5 | −1.6 | −2.1 | −1.0 | −2.0 | −0.8 |
+   | head start × 2 | −0.4 | +1.1 | +1.3 | +0.9 | +0.3 |
+
+   Only a doubled head start is positive overall (+3.2). It is pre-registered as test 4.
+7. **Losses partly recur on the same questions.** bigquery_pass8 and bq17 are different runs of the same questions. Of
+   the 13 questions bigquery_pass8 loses heavily (loss ≥ 0.5) that are mixed in bq17 too, bq17 also loses 6, and 29%
+   of bigquery_pass8's loss sits on questions bq17 also loses. For q36e and q36x it is 2 of 2.
+8. **Where the losses sit.** On SQLite they are concentrated: the top 6 of 25 databases hold 79% (modern_data 3.2 of
+   12.0, log 1.9). On BigQuery they are spread: the top 6 of 40 hold 42%.
+9. **Re-running SQLite SQL is not deterministic.** Rebuilding q36ex8's pools for the bug-fix test changed the content
+   of 35 groups and the row order of 12 more, and split the groups of 2 questions (local029, local335). The changes
+   are different rows among ties (local003, local017, local038, local259, local273, local283, local356) and the last
+   digits of float sums. This is also why 92 of q36ex8's 1,122 SQLite comparisons are "unavailable": the comparison
+   re-runs the SQL and gets a result that does not match the stored preview. The fix test therefore patches the
+   existing pools instead of rebuilding them (`nl2sql-v2/scripts/judge_scoring/build_hybrid.py`).
+
+**What it adds up to.** The judge is a moderately accurate comparer whose errors are confident, consistent and tied
+to particular questions. More samples, other ways of combining votes and (§12–14) prompt changes do not separate its
+good calls from its bad ones. What remains is label problems (about half of BigQuery's loss) and misreads, which only
+a stronger judge has reduced so far (§13: the 27B, 3.8 → 1.0). Judge work at this model size can gain a few questions
+per benchmark at most. The larger lever is the 27–37% of questions with no right answer in any run. Julie's q36f run
+lowers that on SQLite (pass@4 99 against q36e's 92).
+
+### What this suggests (SQLite q36ex8 and BigQuery)
+
+- **More runs.** 8 runs give a small, unresolved gain over 4 on both benchmarks (SQLite +2.0, BigQuery +2.1) for about
+  3 times the calls. They add 6 (SQLite) and 10 (BigQuery) reachable questions, and the judge converts about 2 of
+  each.
+- **Cheapest saving.** Ask each ordered pair once: −0.1 on both, half the calls.
+- **Largest addressable loss.** The judge misreads results that are in its inputs (SQLite 4.6 picks, BigQuery 7.2).
+  - Fixing the comparison tool needs no training. It was flagged in about half the pairs on both benchmarks. The
+    fixes: pick ID-like keys, normalise strings and dates before keying, pair columns by values rather than names,
+    use a relative tolerance and detect scale factors, and sort both previews the same way.
+  - A prompt step that first explains why the two results differ targets the main habit. Prompt rules have failed
+    before (§12–14), so it needs the usual held-out test.
+- **Labels.** On BigQuery about half the remaining loss (9.5 of 19.7) is label problems, so the official score
+  understates the judge.
+- **Not worth it.** Pruning to the most common answers, and skipping the judge when most runs agree.
+- **Small bug.** The SQL/preview mismatch (4 groups on SQLite) is a one-line fix in both pool builders.
+
+**Why not fix the comparison tool.** A broken comparison does not line up with the judge's errors. On SQLite, 36% of
+the pairs the judge leans wrong on show a failure signature in the comparison, against 42% of those it gets right. On
+BigQuery the figures are 13% against 27%. (The signatures: "Comparison unavailable", "No columns could be paired", a
+key with 0 shared rows, "equals" lines on one row.) With comparison v3's +0.1 (§12), this is why no comparison
+rewrite is planned. Asking once against asking twice on five sets, from the same samples: q36e +0.5, q36x −1.0,
+bq17 −0.4, q36ex8 −0.1, bigquery_pass8 −0.1.
+
+### Plan (written Nov 26 evening, before the runs it describes)
+
+1. **Bug fixes.**
+   - Pool builders (`judge_pools.py`, `bq_judge_pools.py`): when a submitted run's SQL replaces the group's SQL, the
+     group's preview, label (SQLite) and containment now come from that run's result. Grouping is unchanged: it is
+     still decided against the first run's result.
+   - `result_compare.py`, every version: no "Within … equals …" lines for a one-row result or an all-empty column.
+     NULL is normalised to 0, so an empty column used to "equal" a column of zeros.
+   - Test: rebuild the q36ex8 and bigquery_pass8 pools and comparisons with the fixed code, and re-judge only the
+     ordered pairs whose prompt text changes (the production judge, 4 samples; `rejudge_pools.py --only-pairs`). All
+     other pairs keep their samples.
+   - **Adopt if** the production score on the two sets' mixed pools together changes by at least −1.0. This is a
+     no-harm check; no gain is expected. Label changes in the affected groups are reported separately.
+   - **Result (Nov 26, 22:15): passes; adopted.**
+     - The fixes changed 4 groups (local007, local066, local098, local354) and 64 judged pairs: 56 SQLite, and 8
+       BigQuery in bq268. 256 calls were made, 1 without a verdict.
+     - Production on the two sets' mixed pools: +0.24 [−0.83, +1.57] (SQLite 86.00 → 86.25, BigQuery unchanged).
+     - The pools that moved: local360 +0.52, where the false "equals" lines on empty columns are gone, and local098
+       −0.28.
+     - No label changed.
+2. **Ask once with 8 runs.**
+   - Test on q36fe8, whose judge errors nobody reads before this is scored: production (`35B_dc@U@V2`) against ask
+     once (`35B_dc@U`, one call per ordered pair, superset rule kept), from the same samples.
+   - **Adopt** `select_answer.py --votes 1` for pools of more than 4 runs if ask once is at least production − 1.0 (of
+     135). Asking twice stays for 4 runs.
+   - **Result (Nov 26, 23:35): passes; adopted.** On q36fe8, ask once scores 88.2 against production's 87.4
+     (+0.8). With the doubled head start of step 4 the two are 89.2 and 89.7 (−0.5), still inside the bar; on the
+     other two 8-run sets the change is +0.1 (q36ex8) and −0.4 (bigquery_pass8). `select_answer.py` now asks once per
+     ordered pair when it is given more than 4 runs.
+3. **q36fe8's errors are not read** until both tests are scored, so it stays an unread test set.
+4. **A heavier majority head start** (added before q36fe8 is scored, after the end-to-end analysis below).
+   - An answer's head start becomes 2 × (its runs − 1) instead of (its runs − 1). In the five read sets it scores
+     −0.4 (q36ex8), +1.1 (bigquery_pass8), +1.3 (bq17), +0.9 (q36e) and +0.3 (q36x) against production: +3.2 in all.
+     Halving the head start loses on all five.
+   - **Adopt only if** it is positive on q36fe8 and the paired question bootstrap over all six sets together leaves
+     out zero (95%). Otherwise production stays.
+   - **Result (Nov 26, 23:35): passes; adopted** (`nl2sql-v2/scripts/judge_scoring/test4_headstart.py`, Monte Carlo over vote draws,
+     the same draws for both rules; exact exp1 agrees to 0.1).
+
+     | set | production (`@U@V2`) | head start ×2 | change [95%] |
+     |---|---|---|---|
+     | SQLite q36ex8 (8 runs) | 86.0 | 85.7 | −0.3 [−2.4, +1.5] |
+     | BigQuery bigquery_pass8 (8 runs) | 116.0 | 117.0 | +1.0 [−1.2, +3.3] |
+     | BigQuery bq17 (4 runs) | 113.1 | 114.4 | +1.3 [−0.6, +3.4] |
+     | SQLite q36e (4 runs) | 83.4 | 84.3 | +0.9 [+0.1, +2.2] |
+     | SQLite q36x (4 runs) | 85.1 | 85.4 | +0.3 [−0.4, +1.3] |
+     | **SQLite q36fe8 (8 runs, unread)** | **87.4** | **89.7** | **+2.3 [−0.0, +4.9]** |
+     | all six (948 questions) | 571.1 | 576.5 | **+5.3 [+0.9, +10.2]** |
+
+     - Resampling question ids instead (the six sets share questions) gives [+0.7, +10.3].
+     - Against the rule the code actually ran until Nov 26 (plain win counts) the change is +3.1 [+0.2, +6.4] on
+       q36fe8 and +5.3 [+0.8, +10.2] over the six sets.
+     - The gain comes from easy pools (q36fe8: 50.2 → 53.0), where the majority answer is right and the judge would
+       have overturned it. On contested pools it loses a little (5.2 → 4.7).
+     - Caveat: the rule was picked from seven alternatives on the five read sets, so only q36fe8 is fresh evidence,
+       and there its interval just touches zero. With ask once (the 8-run setting) the gain is smaller: +1.4
+       [−0.4, +3.5] over the three 8-run sets.
+
+### Production from Nov 26
+
+`select_answer.py --mode pairwise --thinking`, defaults: the `diff_cmp` prompt; each answer scores 2 × (its runs − 1)
+plus, for each rival, the rival's runs times its share of the pair's calls; then the superset rule. It asks every
+ordered pair twice with up to 4 runs (`@U@V2@H2`) and once with more (`@U@H2`). `round_robin_pick` in
+`select_answer.py` gives the same pick as `selection_eval.py` on 3,000 random pools. Same stored samples, correct
+picks:
+
+| set | runs | production to Nov 26 (`@U@V2`) | from Nov 26 | change | pass@K |
+|---|---|---|---|---|---|
+| SQLite q36e | 4 | 83.4 | 84.3 (62.4%) | +0.9 | 92 |
+| SQLite q36x | 4 | 85.2 | 85.4 (63.3%) | +0.3 | 91 |
+| SQLite q36f (Julie), sub-pool of q36fe8 | 4 | 88.4 | 89.7 (66.4%) | +1.3 | 99 |
+| SQLite q36ex8 | 8 | 86.0 | 85.8 (63.6%) | −0.2 | 98 |
+| SQLite q36fe8 | 8 | 87.4 | 89.2 (66.1%) | +1.8 | 107 |
+| BigQuery bq17 (all 204) | 4 | 113.1 | 114.4 (56.1%) | +1.3 | 129 |
+| BigQuery bigquery_pass8 | 8 | 116.1 | 116.6 (57.2%) | +0.5 | 136 |
+
+All of these are official-scorer numbers. Except for q36fe8, they come from the sets the rule was chosen on.
+
+### SQLite q36fe8: error analysis (Nov 27, after both tests were scored)
+
+The same method as for q36ex8 (`results/pass8_anatomy/`: `anatomy8.py --rule nov26`, `make_packets8.py`, 7 readers
+on `READER_BRIEF.md`, `aggregate8.py --rule nov26`; plus `fe8_extra.py`). Unlike the q36ex8 analysis, it is done
+under the Nov 26 rule (ask once, head start ×2), which is what now runs for 8 runs. The pools and comparisons were
+built before the Nov 26 bug fixes. Outputs: `sqlite_fe8_anatomy.txt`, `sqlite_fe8_rules.txt`, `sqlite_fe8_e2e.txt`,
+`sqlite_fe8_extra.txt`, `sqlite_fe8_readings_summary.txt`, and the readings in `sqlite_fe8/readings/`.
+
+**Where the questions go.**
+
+| | questions |
+|---|---|
+| no run has a right answer | 28 |
+| every run is right | 32 |
+| mixed | 75, of which the judge picks 57.2 right and loses 17.8 |
+| total picked right | **89.2** (majority vote 85.8, pass@8 107) |
+
+The judge recovers 3.4 of the 21.2 questions between majority vote and pass@8 (16%; under the old rule 1.6, or 8%).
+That is less than on the other sets (23–63%) because majority vote is already strong here.
+
+**How the judge does per comparison.**
+- It is right on 72% of right-against-wrong comparisons: 0.80 with 2 answers in the pool, 0.82 with 3, and 0.68–0.72
+  with 4 or more.
+- Its confidence is at least 0.99 on every call, and it does not separate right calls from wrong ones (AUROC 0.57).
+- Comparisons it gets wrong in every sample hold 5.9 of the 19.6 picks lost under the old rule. Asking more times
+  cannot fix those.
+- Order still matters on close calls: P(right) is 0.77 with the right answer shown first and 0.68 with it second.
+  In 9 pairs the verdict simply follows which answer is shown first.
+
+**Why it picks wrong.** Readers read all 87 pairs the judge leans wrong on or splits (39 questions). Joint gain is
+what fixing every pair of that kind together would add:
+
+| cause | pairs | questions | joint gain | q36ex8 (old rule) |
+|---|---|---|---|---|
+| misreads what it was shown | 26 | 14 | 5.0 | 4.6 |
+| holds hard-coded values or SQL style against the right answer | 19 | 10 | 4.4 | 1.0 |
+| the label is arguable or wrong | 21 | 12 | 3.9 | 2.4 |
+| same answer in another form only the gold accepts | 13 | 7 | 2.0 | 1.0 |
+| needs data it cannot see | 4 | 3 | 1.7 | 0.9 |
+| penalises extra columns | 4 | 4 | 0.0 | 0.0 |
+| all 87 together | 87 | 39 | 17.1 | 11.0 |
+
+- **The main habit is grading the SQL instead of the result.** Six of the seven readers named it independently.
+  - The judge rewards what a query says it does: "implements FIFO", "deterministic tie-break", "accounts for extras",
+    a computed value over a correct hard-coded one.
+  - It misses values that are plainly off: 6.0 where the right answer is about 60 (local049), a column of zeros
+    (local075), an April total of 0.0 (local298).
+  - It still penalises hard-coded values and extra columns, although its prompt says how the SQL is written is not a
+    criterion and extra columns are fine. Prompt rules have not changed this habit before (§12–14).
+- **Style bias is larger than on q36ex8** (4.4 against 1.0). It comes from runs of both sets, and most of it sits on
+  local049 (one wrong answer beats three right groups) and local018. It looks like question-to-question variation,
+  not a q36f effect.
+- **About a third of the loss is not the judge's fault.** Label problems and form-only differences hold 5.9 of 17.1.
+  Some of the problems the readers found:
+  - local010: the gold counts two-way routes twice, and an open GitHub issue reports it; the judge's pick was right.
+  - local098: the gold counts a NULL person as an actor.
+  - local130: the scorer checks an unrequested column (known).
+  - local354: open GitHub issue.
+  - local008, local056, local263: the question allows two readings.
+  - local041: rounding (78.1 against 78.1473).
+  - local157: dates as DD-MM-YYYY strings.
+  - local168: a tie broken differently by DuckDB and SQLite.
+  - local355: 0.0008 outside the tolerance.
+- **The comparison tool.** Readers flagged problems in 39 of the 87 pairs:
+  - months written '2020-02' and '2020-02-01' not matched;
+  - NULL shown as 0;
+  - "Comparison unavailable" for one-row results;
+  - counts paired with percentages;
+  - repeated names listed without a count of distinct ones;
+  - a column that is the same in every row not pointed out.
+
+  As on the other sets, though, the failure signatures are rarer where the judge leans wrong (17% of pairs) than
+  where it leans right (28%). So they do not explain its errors.
+
+**What the new rule changed.**
+- 20 questions move: 14 up (+2.7) and 6 down (−1.0).
+- Most of the gain is where the largest answer is right (12 questions, net +1.8), for example local168 +0.8 and
+  local098 +0.5. There the judge used to overturn a right majority.
+- The largest losses: local132 −0.3 (one right run against a larger wrong answer), local041 −0.3 and local330 −0.3.
+
+**Why Julie's 4 runs alone do as well as all 8.**
+- All 8 runs do better than her 4 on 12 questions (+5.8). Four of the five largest gains are questions her runs never
+  answer right: local163, local059, local034 and local297.
+- They do worse on 15 questions (−6.4). In 11 of those (−5.3) the wrong answer that wins comes only from the q36e
+  runs:
+  - local049: q36e's 6.0 beats the right 60.33 every time;
+  - local067: two q36e runs beat four right q36f runs every time;
+  - local050.
+- So runs from a weaker agent add wrong answers that the judge prefers, about as often as they add new right ones.
+
+**Other findings.**
+- **Right answers split into several groups.** In 35 of the 75 mixed questions the right answer appears as two or
+  more groups: 27 with the same rows but different columns, 8 with values the scorer accepts either way. Each group
+  then gets a smaller head start. Counting the runs of contained or containing answers in the head start (a rule
+  that needs no labels; `support_headstart.py`, exploratory) scores −1.2 over the six sets and −2.1 on
+  bigquery_pass8, so it is dropped.
+- **Losses recur.** 46% of the loss is on questions q36ex8 also loses heavily: local049, local050, local056,
+  local067, local201, local220, local330 and local355. The two sets share the q36e runs, so this is not an
+  independent check.
+- **By database.** The top 6 of 25 databases hold 63% of the loss: modern_data 2.2, f1 2.0, complex_oracle 2.0,
+  bank_sales_trading 2.0, log 1.6, California_Traffic_Collision 1.4.
+- **Other selection rules** (`sqlite_fe8_rules.txt`, old rule as the base): only the rules already tested help. The
+  head start ×2 gives +2.3, and "majority unless beaten in every call" gives +2.4, which had lost on q36ex8 and q36x
+  (−3.2 and −2.6). Top-k pruning and skipping the judge when most runs agree do not help.
+- A bug in the anatomy's reason-citation table: its "date" pattern also matched "candidate". It is fixed; no number
+  from that row was reported.
+
+**What it suggests.**
+- At 8 runs the judge loses about 18 questions on SQLite. About a third of that is label problems. Most of the rest
+  is two habits, grading SQL over results and missing odd values, that the prompt already argues against. No further
+  prompt change is planned on this evidence.
+- **Better runs beat more runs.** Julie's 4 runs score as well as 8 runs that mix in a weaker agent's. Pass@K runs
+  should come from the best agent setup, not from adding more runs of an older one.
+- **A stronger judge** is the one change that has reduced misreads (§13: the 27B, misreads 3.8 → 1.0). It still
+  needs the team's decision.
+
+### SQLite q36fe8: the 27B judge (Nov 27–28)
+
+Same pools, comparisons and prompt (`diff_cmp`, thinking) as the 35B above; only the judge changes, to
+Qwen3.8-27B. Scored with `nl2sql-v2/scripts/judge_scoring/score_27b.py` (4 samples per ordered pair, 4,656 calls).
+
+| correct of 135 | pass@1 | majority | 35B | **27B** | 27B − 35B [95%] | questions up / down | pass@K |
+|---|---|---|---|---|---|---|---|
+| all 8 runs, rule from Nov 26 | 75.62 | 85.8 | 89.18 (66.1%) | **93.78 (69.5%)** | +4.60 [−0.3, +10.0] | 18 / 9 | 107 (79.3%) |
+| all 8 runs, rule to Nov 26 | 75.62 | 85.8 | 87.41 (64.7%) | 93.76 (69.5%) | +6.35 [+1.0, +12.1] | 16 / 6 | 107 |
+| Julie's q36f, 4 runs, rule from Nov 26 | 78.75 | 84.5 | 89.75 (66.5%) | **91.60 (67.9%)** | +1.86 [−2.8, +6.8] | 7 / 6 | 99 (73.3%) |
+| Julie's q36f, 4 runs, rule to Nov 26 | 78.75 | 84.5 | 88.44 (65.5%) | 90.60 (67.1%) | +2.16 [−2.5, +7.2] | 7 / 6 | 99 |
+
+- **The 27B is better on 8 runs and about even on 4.** On 8 runs it gains 4.6 under the current rule (just short
+  of resolved) and 6.4 under the old one. On Julie's 4 runs the gain is 1.9 and not resolved.
+- **With the 27B, more runs help.** The 27B scores 93.8 on 8 runs and 91.6 on Julie's 4. The 35B scores about the
+  same on both (89.2 and 89.7). Earlier in this section, "better runs beat more runs" holds for the 35B only.
+- **It closes about a quarter of the gap to pass@8.** The 35B leaves 17.8 questions between its picks and pass@8;
+  the 27B leaves 13.2.
+- **Where it moves** (8 runs, current rule). Gains of about one full question: local201, local056, local018 (35B
+  0.0 → 1.0), local132, local329, local067, local274, local298. local056 and local201 are among the questions both
+  pass@8 sets lose heavily. Losses: local030 (1.00 → 0.19), local098 (0.89 → 0.25), local263 (0.62 → 0.00), local157,
+  local168.
+- **On the 87 comparisons the 35B leans wrong on** (the readers' causes from the error analysis above), the 27B
+  picks the right answer more often in every group: misreads 0.30 → 0.72, hard-coding or style 0.20 → 0.61, gold
+  conventions 0.22 → 0.67, questionable labels 0.26 → 0.36. These comparisons were chosen because the 35B got them
+  wrong, so any second judge would look better on them partly by chance. The smallest change is on questionable
+  labels, which fits those labels being doubtful.
+- **Token budget.** The 27B ran with 32,768 tokens. 8 of 4,656 calls (0.2%) ran out and 18 (0.4%) ended without a
+  verdict. At 8,192 tokens, about 19% of its calls ran out; the 35B at 8,192 runs out on about 1%.
+- **How the run avoided favoring short reasoning.** Preempted calls were continued from text saved every 30 s
+  (`rejudge_pools.py --extend-truncated --checkpoint 30`), so each call is one draw. 181 calls were continued.
+  238 were drawn again, but none of them had saved text: each was lost while queued or in its first 30 s, which
+  does not depend on how long its reasoning would have been. The first try at 8,192 tokens redrew lost calls,
+  which keeps the short ones; those records are set aside (`*.bak_nov27_8k` on Babel).
+- **Cost.** Two A6000s per job and about 21 hours per job for 2 samples, including 2–3 preemptions each. The 27B
+  is dense: it uses about 9 times the compute per token of the 35B, which has about 3B active parameters, and it
+  reasons longer. Whether that fits the small-model goal is still the team's decision.
+
+**Where the 27B still goes wrong (Nov 28; numbers only, nobody has read its reasoning yet).** `anatomy8.py --rule
+nov26` on its calls (`results/pass8_anatomy/sqlite_fe8_27b_anatomy.txt`; the script's fixed labels "8 samples" and
+"no verdict at 8,192 tokens" mean 8 calls per pair and, here, 32,768 tokens). The causes are the readers' labels
+from the 35B error analysis. They describe the pair, not the 27B's reasoning.
+- **Fewer wrong comparisons.** It leans wrong on or splits 53 right-vs-wrong comparisons in 23 questions (35B: 87
+  in 39). Fixing each one alone would gain 12.5 (35B: 16.8).
+- **What is left is steady, not noise.** Comparisons it always gets wrong: 21 (35B: 22). Mostly wrong falls from 45
+  to 20, and split from 20 to 12. Sending each comparison to its majority changes nothing (61.0 against 61.8 on the
+  75 mixed questions). Fixing the always-wrong ones would give 69.0.
+- **No order bias.** P(right) is 0.825 with the right answer shown first and 0.830 shown second (35B: 0.766 and
+  0.675). Comparisons whose verdict follows the order: 3 (35B: 9).
+- **What it fixed.** Answers that differ in columns (right has fewer columns: P(right) 0.62 → 0.82). Among its
+  wrong calls, reasons citing filters fall from 30.5% to 14.6%, extra or missing columns from 16.6% to 3.4%, and
+  hard-coded values from 12.5% to 5.0%. Of the 35B's 87, it fixes misreads 17 of 26, hard-coding or style 11 of 19,
+  gold conventions 7 of 13, and questionable labels 5 of 21.
+- **What is left, by cause** (gain if each comparison is fixed alone, 12.5 in all): questionable labels 16
+  comparisons (3.4), hard-coding or style 8 (3.1), new mistakes the readers never saw 10 (2.4), a fact hidden in the
+  data 2 (1.8), gold conventions 6 (1.3), misreads 9 (0.5). Misreads are nearly gone; about a quarter of what is
+  left is label problems.
+- **Habits that remain.** It still prefers the longer query: P(right) is 0.73 when the right answer has the shorter
+  SQL and 0.90 otherwise (35B: 0.60 and 0.81). The biggest remaining group is same-shape results whose values
+  differ (8.4 of 13.3).
+- **Largest losses.** local098 (2.25: it gets all 3 of its comparisons wrong; two have questionable labels, for
+  example whether a NULL actor group counts), local049 (2.0: it rejects the right answer for hard-coding 'Fintech'
+  and keeps one that counts by founding year instead of the year a company joined), local330 (1.25), local050 (1.0:
+  the right answer leaves out filters the question states, so it cannot be judged from the inputs), local263 (1.0,
+  questionable label).
+- **New mistakes** where the 35B was mostly right: 10 comparisons in 7 questions. Only local030 (35B 1.00 → 0.50)
+  and local330 (0.88 → 0.00) cost points, about 2.1 together.
+
+**The 27B's reasoning, read (Nov 28).** 7 readers on `READER_BRIEF.md`, with no access to the 35B readings, read all
+53 comparisons. Packets: `make_packets8.py --excerpt 4000,3500` (each sample's first 4,000 and last 3,500 characters
+of reasoning; the readers said this was enough on all 53). Summary: `sqlite_fe8_27b_readings_summary.txt`; readings
+in `sqlite_fe8_27b/readings/`.
+
+| cause | comparisons | questions | gain if each fixed alone | fixed together |
+|---|---|---|---|---|
+| questionable label | 22 | 11 | 4.1 | 4.6 |
+| misread what it was shown | 13 | 7 | 3.8 | 2.6 |
+| a fact hidden in the data | 4 | 4 | 1.8 | 1.8 |
+| hard-coding or style held against the right answer | 4 | 4 | 1.5 | 1.5 |
+| gold convention (same values, other form) | 8 | 6 | 1.3 | 1.3 |
+| extra columns or detail | 2 | 2 | 0.0 | 0.0 |
+| all 53 | | 23 | | 12.6 |
+
+- **About 5 of the 12.6 cannot be fixed by the judge.** "Nothing would fix it" (label problems) is 3.6 and "needs
+  information it lacks" is 1.8. "A short rule" is 5.9 and "better reasoning" is 1.7.
+- **The two reads agree.** On the 43 comparisons read for both judges, the readers gave the same cause on 32 (74%),
+  and 14 of the 16 label problems again. Most changes move a 35B "hard-coding or style" reading to a misread or a
+  label problem: when the 27B loses local049, it is because it reads "new" as the founding year, not because of the
+  hard-coded 'Fintech'.
+- **The computed comparison misleads.** Readers noted a fault in it on 38 of 53 comparisons (16 of the 25 that cost
+  points):
+  - It says "same" for values that differ within the 0.01 tolerance and does not say a tolerance was used. The
+    judge then argues over the digits (local133, local029, local130), or misses that the underlying sets differ
+    (local355).
+  - It prints NULL or an empty string as 0 (local157, local330, local309).
+  - It keys on a text label column, so it never compares the real values (local220, local010, local008).
+  - It cannot pair columns whose names or keys differ only in form (local297 pairs a percentage with a count;
+    local067 tier 1 vs 'Tier 1'; local330 '/detail' vs '/detail/'; local157 two date formats give 0 shared keys).
+  - It says "comparison unavailable" for one-row results (local007, local168, local017).
+- **The judge's habits** (the readers' most common ones):
+  - It reads the question too literally. It calls a needed step "unrequested" (local355, local330, local168), will
+    not sum without the word "total" (local008), and keeps a stored date format instead of ISO (local157).
+  - It invents a requirement from one word: "FIFO" in local274 makes it divide by purchase lots.
+  - When the results agree, it decides on surface form: a ROUND that changes nothing, label wording, "exactly the
+    requested columns". If it is still undecided, it goes by position: local297 pair 3 and local274 pair 2 follow the
+    order every time. Overall order bias is still small.
+- **Rules the readers suggest:** give dates as ISO (flips all 3 local157 comparisons; pair 2 alone is worth 1.0); a
+  space or separator alone is not decisive (local073). The superset rule already covers local130.
+
+### The result comparison, version 4 (Nov 28; built, judged in "Comparison version 4 and the form and length rules, judged")
+
+`result_compare.py --version 4` (default still 2, which production and every score above use). It fixes the faults
+the readers found:
+- NULL prints as NULL, not 0.
+- Values equal only within 0.01 are said to be so, with an example, plus a closing line. Float-precision noise
+  is named as such.
+- The row key is the column that matches the most rows, text first; it no longer keys on a label column.
+- Keys written differently are matched one to one: case, spacing and slashes, dates in another format, a month
+  against a first-of-month date, and word subsets.
+- Columns pair on loosely compared values, and a text column holding numbers pairs with the number column
+  ('Tier 1' ~ 1). Pairs made from column-name words alone are marked.
+- Spacing-only text differences are named, and long texts are cut where they first differ.
+- "none only in B" replaces "(0): -".
+
+`build_compare_cache.py --cmp-version 4` also takes the stored preview as the full result when it shows every row.
+That is exactly what the judge saw, so a re-run that differs in float digits, column names or tie order no longer
+makes the pair "Comparison unavailable".
+
+On q36fe8 (offline, from a dump of every group's full result; `results/pass8f/cmpfix/`):
+- Unavailable groups fall from 11 to 1, and unavailable comparisons from 66 to 8 (local283, 88 rows, ties).
+- The text changes on 935 of 1,164 ordered pairs, mostly wording.
+- Version 2 rebuilt offline matches the stored cache, apart from re-runs that do not repeat exactly and the Nov
+  26 fix.
+- Every case the readers named reads correctly in `reader_cases.txt`.
+
+It was designed from this set's errors, so a score on q36fe8 is in-sample. BigQuery pass@8 is the held-out check.
+
+### Which 4-run sets (Nov 28)
+
+35B judge, current rule for 4 runs (`@U@V2@H2`), correct of 135 (`results/pass8f/cmpfix/runsets_4run_compare.txt`):
+
+| 4-run set | whose | pass@1 | majority | 35B pick | pass@4 | pass@8 with q36f |
+|---|---|---|---|---|---|---|
+| q36 | Sandeep, Sept | 62.0 | 67.2 | 78.3 | 85 | 104 |
+| q36s | Sandeep, Sept (search fixed) | 64.5 | 71.0 | 79.6 | 95 | 108 |
+| q36rg | Sandeep, Oct 6 (gated rubric) | 69.0 | 73.2 | 86.6 | 94 | 107 |
+| q36e | Sandeep, Oct 7 (explored enrichment, old index) | 72.5 | 78.5 | 84.9 | 92 | 107 |
+| q36x | Sandeep, Oct 8 (rebuilt index) | 67.5 | 75.2 | 85.6 | 91 | 106 |
+| q36f | Julie, Nov 24 | 78.75 | 84.5 | 89.75 | 99 | — |
+
+Julie has no other 4-run set (the q36e/q36x files on her branch are Sandeep's). q36e has Sandeep's best single
+runs and majority vote, and Julie measured q36f against it. q36rg's judge pick is 1.7 higher and q36s reaches one
+more question with q36f, but both differences are within run-to-run noise. The 27B columns of the older sets are
+not comparable: the q36e/q36x 27B file is empty, and the Nov 12 27B samples ran at 8,192 tokens with 23% of calls
+without a verdict.
+
+### Comparison version 4 and the form and length rules, judged (Nov 28–29)
+
+Arms, each against the same judge's baseline (diff_cmp prompt, comparison version 2), on SQLite q36fe8 (8 runs, and
+Julie's 4 alone) and BigQuery pass@8 (8 runs, held out: nothing here was designed from it):
+- **v4**: the same prompt with comparison version 4.
+- **v4fl**: comparison version 4 plus two prompt rules (`dc_fl` in `judge_prompts.py`). The form rule prefers
+  YYYY-MM-DD dates, plain numbers and a full name in one column when two results hold the same values. The length
+  rule says that a longer query, more steps or a named method such as FIFO is not evidence of a right result.
+
+The 35B ran at 8,192 tokens. Its cut-off calls, in the baseline and in both arms, were then continued to 32,768 from
+their saved text, so both budgets are scored. The 27B runs at 32,768. Scorer: `nl2sql-v2/scripts/judge_scoring/score_v4.py`.
+
+35B, comparison version 4 (all 4 samples), correct answers (SQLite of 135, BigQuery of 204):
+
+| set | budget | baseline | v4 | change [95% range] | questions up / down |
+|---|---|---|---|---|---|
+| SQLite, 8 runs | 32,768 | 89.20 | 88.37 | −0.83 [−2.6, +0.9] | 11 / 13 |
+| SQLite, 8 runs | 8,192 | 89.18 | 88.01 | −1.17 [−3.0, +0.6] | 10 / 14 |
+| SQLite, Julie's 4 | 32,768 | 89.83 | 88.90 | −0.93 [−3.7, +1.7] | 5 / 7 |
+| BigQuery, 8 runs | 32,768 | 116.66 | 115.95 | −0.71 [−2.8, +1.1] | 9 / 9 |
+| BigQuery, 8 runs | 8,192 | 116.58 | 115.90 | −0.68 [−2.8, +1.2] | 9 / 9 |
+
+(8 runs: rule from Nov 26, `@U@H2`; Julie's 4: `@U@V2@H2`. With the rule before Nov 26, `@U@V2`, the changes are
+−0.58 on SQLite and +0.22 on BigQuery.)
+
+The new comparison does not help the 35B. Every range includes zero, and two runs of one setup differ by about 1.5.
+Per pair, the share of right verdicts on pairs with one right side moves 72.1% → 73.3% on SQLite and 77.5% → 78.2%
+on BigQuery. Pairs whose comparison text changed move about as much as pairs whose text did not (SQLite +1.7 vs −0.9
+points, BigQuery +0.4 vs +1.3), so the text change made no measurable difference. The losses read pair by pair are
+one or two verdicts of four flipping. On BigQuery, pairs where the text now says values are "equal only within
+0.01" did slightly worse (−2.1 points, 72 pairs), which is also within noise.
+
+Continuing the 35B's cut-off calls to 32,768 barely moves its score. Calls without a verdict fall from 29 to 3 on
+SQLite and from 91 to 15 on BigQuery, while the baseline moves 89.18 → 89.20 and 116.58 → 116.66.
+
+35B, comparison version 4 plus the rules (v4fl), all 4 samples (SQLite done Nov 28 23:13, BigQuery Nov 29 01:01):
+
+| set | budget | baseline | v4fl | change [95% range] | questions up / down |
+|---|---|---|---|---|---|
+| SQLite, 8 runs | 32,768 | 89.20 | 90.37 | +1.17 [−2.3, +5.0] | 13 / 12 |
+| SQLite, 8 runs | 8,192 | 89.18 | 90.22 | +1.04 [−2.5, +4.9] | 13 / 12 |
+| SQLite, Julie's 4 | 32,768 | 89.83 | 89.01 | −0.82 [−4.2, +2.3] | 6 / 7 |
+| BigQuery, 8 runs | 32,768 | 116.66 | 114.58 | −2.08 [−4.5, +0.2] | 7 / 16 |
+| BigQuery, 8 runs | 8,192 | 116.58 | 114.20 | −2.38 [−4.6, −0.4] | 8 / 16 |
+
+(With the rule before Nov 26: SQLite +1.86 [−2.3, +6.4]; BigQuery −2.48 [−5.0, +0.1] at 32,768 tokens and −2.92
+[−5.1, −1.0] at 8,192.)
+
+SQLite: not resolved, and the two sets point different ways. The range is wider than for v4 alone, because the rules
+change the pick on more questions in both directions (13 up, 12 down). Against v4 alone, adding the rules gives +2.0
+on 8 runs and +0.1 on Julie's 4. After 3 of the 4 samples the 8-run change was −0.86, so one sample moved the total
+by about 2. The rules were written from this set's errors, so SQLite is in-sample.
+
+BigQuery, the held-out test: the rules lose about 2 questions, 16 down against 7 or 8 up. At 8,192 tokens, the budget
+the 35B runs at in production, the range excludes zero. Against v4 alone, adding the rules gives −1.37 (32,768) and
+−1.70 (8,192). The largest losses at 32,768 are ga013 −0.52, bq356 −0.41, bq414 −0.38 and bq055 −0.37.
+
+Where the loss comes from (`nl2sql-v2/scripts/judge_scoring/v4fl_reasons.py`; 35B at 8,192, calls on pairs with one right side):
+- On BigQuery the share of right verdicts falls from 77.5% (v4) to 75.2%. The drop is about the same whether the
+  right query is more than 15% longer than the wrong one (−2.2 points), of similar length (−2.8) or shorter (−1.9),
+  so the length rule does not simply push the judge toward short queries.
+- Reasons that talk about output form (format, percentages, scaling, one column) are as common as before (14% of
+  calls) but wrong more often (21% against 16%). That is about a third of the drop; the rest is spread over all
+  kinds of pairs. Read pair by pair, the losing verdicts pick a side for its output form when the values differ
+  (bq055: "scales the decimal differences to percentages"), or the query with the simpler key or array handling
+  (bq356: station id alone instead of station and WBAN; bq414: the first array element instead of UNNEST).
+- On SQLite the share barely moves (72.5% → 72.8%). There the rules help a little when the right query is the
+  shorter one (+1.7 points) and cost a little when it is the longer one (−1.0), which is what the length rule aims at.
+
+So the rules do not carry over to new data: on BigQuery they make the judge slightly worse almost everywhere.
+
+27B (32,768 tokens), SQLite done (all 4 samples, Nov 29 02:12):
+
+| set | arm | baseline | arm | change [95% range] | questions up / down |
+|---|---|---|---|---|---|
+| SQLite, 8 runs | v4 | 93.78 | 92.14 | −1.64 [−3.8, +0.1] | 4 / 10 |
+| SQLite, 8 runs | v4fl | 93.78 | 95.00 | +1.21 [−0.0, +2.6] | 7 / 2 |
+| SQLite, Julie's 4 | v4 | 91.60 | 92.06 | +0.45 [−0.0, +1.4] | 1 / 0 |
+| SQLite, Julie's 4 | v4fl | 91.60 | 93.13 | +1.53 [−0.0, +3.7] | 3 / 0 |
+
+(With the rule before Nov 26: v4 −1.51 [−3.5, −0.0], 2 / 6; v4fl +1.09 [−0.7, +3.4], 6 / 3.) The new comparison
+alone does not help the 27B either. With the rules, the 27B gains a little on SQLite, as the rules intend: per pair
+the share of right verdicts goes 83.0% (v4) → 83.9% (v4fl), and reasons that talk about output form are wrong less
+often (22% against 27%). This is in-sample, as for the 35B.
+
+27B (32,768 tokens), BigQuery done (all 4 samples, Nov 29 17:48; its baseline is a new run, `b27v2`):
+
+| set | arm | baseline | arm | change [95% range] | questions up / down |
+|---|---|---|---|---|---|
+| BigQuery, 8 runs | v4 | 120.89 | 121.15 | +0.25 [−0.7, +1.2] | 8 / 7 |
+| BigQuery, 8 runs | v4fl | 120.89 | 121.43 | +0.54 [−0.8, +1.9] | 9 / 6 |
+
+(With the rule before Nov 26: v4 +0.36 [−1.1, +1.8]; v4fl +1.03 [−0.1, +2.5], 6 / 1.) Neither change moves the 27B
+on BigQuery. Per pair, its share of right verdicts on pairs with one right side is 85.3% (baseline), 85.6% (v4) and
+85.5% (v4fl), against the 35B's 77.5% with v4. Unlike for the 35B, the rules do not hurt the 27B, but they do not help
+it either; reasons that talk about output form are rare for the 27B (7% of calls). (Early reads during the run, on
+part of the samples, ranged from −0.22 to +0.58 for v4fl.)
+
+The 27B against the 35B, each with its production setup, on 8 runs (`nl2sql-v2/scripts/judge_scoring/cross_judges.py`, paired by question):
+
+| | 35B | 27B | change [95% range] | questions up / down |
+|---|---|---|---|---|
+| SQLite q36fe8 (of 135; pass@8 107) | 89.18 | 93.78 | +4.60 [−0.3, +10.0] | 18 / 9 |
+| BigQuery bigquery_pass8 (of 204; pass@8 136) | 116.58 | 120.89 | +4.31 [−1.9, +10.4] | 18 / 10 |
+
+The 27B leads on both by about 4.5 questions; neither range excludes zero.
+
+Decision (Nov 29): neither comparison version 4 nor the form and length rules is adopted, for either judge.
+Production stays on the diff_cmp prompt with comparison version 2. Whether to deploy the 27B instead of the 35B is
+the team's call (it is larger than the small-model goal).
+
+### Rohini's final BigQuery runs (Nov 29)
+
+Rohini's `bigquery_finalpass8` (branch rohini-platforms, Nov 28–29): 8 new temperature-0.7 runs over the same 204
+questions, with three generation changes made on Nov 27: notes on how five databases lay out their data (GA4,
+Firebase, GA360, World Bank, NOAA weather), four general SQL rules written from the questions no run had solved on
+these same 204, and a check that lets the critic reject a fallback answer. So their gain over the Nov 24 runs is
+in-sample.
+
+| | Nov 24 runs (`bigquery_pass8`) | final runs | change by question |
+|---|---|---|---|
+| average single run | 98.2 (48.2%) | 101.4 (49.7%) | +3.1 [−2.2, +8.8], 47 up / 47 down |
+| some run right (pass@8) | 136 | 140 | +4 [−5, +13], 12 gained / 8 lost |
+| every run right | 55 | 52 | |
+
+All of the single-run gain is on the five databases with notes (+3.1 over 55 questions; 0.0 over the other 149).
+Eval set (`~/bq_finalpass8`, `slurm/bq_pass8_pools.slurm` with `BASE`/`EVOUT`): contested 21, easy 66, all correct
+52, none correct 65; 1,674 ordered pairs (6,696 calls at 4 samples). One question's only right run has no stored
+result to show, so the judge can reach 139. The production 35B judged it on Nov 29, 13:49–18:22 (session `j35bqf8`;
+68 of 6,696 calls without a verdict; `nl2sql-v2/scripts/judge_scoring/score_rf.py`):
+
+| correct of 204 | average single run | majority vote | 35B judge (production) | reachable |
+|---|---|---|---|---|
+| Nov 24 runs | 98.2 (48.2%) | 110.2 | 116.58 (57.1%) | 136 |
+| final runs | 101.4 (49.7%) | 110.1 | 116.10 (56.9%) | 139 |
+
+End to end, final runs against the Nov 24 runs with the same judge: −0.48 [−8.9, +8.0], 23 questions up and 26 down.
+The better single runs do not give a better pick. The final runs have more questions where the runs disagree (87
+against 80) and fewer where every run is right (52 against 56 in the eval sets), and the judge picks right in 73.7%
+of the disagreeing questions against 75.7% before. The 27B judges the final runs from Nov 29, 18:45 (jobs `bf27a`,
+`bf27b`, 2 samples each, 32,768 tokens, cut-off and lost calls continued; about a day).
+
+### Results first (`dc_rf`), judged again (Nov 29; plan written before any call)
+
+- **Why.** Every error analysis above finds the same habit: the judge grades the SQL instead of the result. `dc_rf`
+  (§13) shows both results and the comparison before the SQL, and its steps say to start from where the results
+  disagree and to use the SQL only to find what causes each disagreement. It was tested only on BigQuery (+0.9
+  [−3.1, +4.9] on 68 unread pools), where label problems hold half the loss and SQL style little (1.0 pick); never
+  on SQLite, where SQL style costs the 35B 4.4 picks.
+- **Arms.** The 35B at 8,192 tokens, `dc_rf` unchanged, 4 samples per ordered pair, comparison version 2:
+  1. BigQuery, Rohini's final runs (no one has read their pairs), against the production arm above, judged the same
+     day on the same cluster;
+  2. SQLite q36fe8 (8 runs), against its production arm (Nov 26–28 calls, 8,192 view).
+- **Score.** 8 runs, rule `@U@H2`; paired question bootstrap over whole run sets.
+- **Pass.** BigQuery gain with its 95% range above zero, and SQLite at least −1.5. Two runs of one prompt can differ
+  by about 1.5 (§13), so a pass under +2 is judged again before it is adopted.
+- One session, `j35rf` (`QUEUE=~/bq_finalpass8/queue_rf`; arm files can now name their own eval set; outputs in
+  `~/judge-tmp/bq_finalpass8/35b_rf` and `~/judge-tmp/pass8f/35b_rf`).
+
+**BigQuery result (Nov 29, 21:14; all 6,696 calls, 4 samples each, 87 with no verdict vs 68 for production).**
+Scored with `nl2sql-v2/scripts/judge_scoring/score_rf.py`.
+
+| BigQuery, Rohini's final runs (204) | production `diff_cmp` | `dc_rf` |
+|---|---|---|
+| score, 8 runs `@U@H2` | 116.10 | 117.07 |
+| change | — | +0.96 [−2.1, +4.2], up/down 13/16 |
+| right-vs-wrong calls judged right (3,176 calls) | 73.0% | 73.9% |
+| per-question mean change in that accuracy | — | −0.6 points [−3.2, +1.8], up/down 30/32 |
+| contested (21 questions) / easy (66) | 63.9% / 76.8% | 67.9% / 76.4% |
+| same winner when the pair order is swapped | 81.0% | 79.1% |
+
+- **Fails the pass bar:** the BigQuery range includes zero. `dc_rf` is not adopted, whatever SQLite shows.
+- It is the same size as the first test (+0.9 [−3.1, +4.9], §13). Two tests of about +1 on BigQuery: if there is
+  a gain, it is too small for these sets to show. The small gain comes from the 21 contested questions; on the easy
+  ones nothing changes.
+- The BigQuery calls file is compressed on Babel (md5 `9d8aacc4`).
+
+**SQLite result (Nov 29, 23:57; all 4,656 calls, 4 samples each, 25 with no verdict vs 29 for production).**
+
+| SQLite q36fe8 | production `diff_cmp` | `dc_rf` |
+|---|---|---|
+| score, 8 runs `@U@H2` (75 mixed + 32 all correct; reachable 107) | 89.18 | 89.52 |
+| change | — | +0.34 [−1.9, +2.7], up/down 12/12 |
+| score, Julie's 4 runs `@U@V2@H2` | 89.75 | 89.27 |
+| change | — | −0.48 [−2.6, +1.3], up/down 4/5 |
+| right-vs-wrong calls judged right (2,208 calls) | 71.4% | 73.5% |
+| per-question mean change in that accuracy | — | +2.3 points [+0.1, +4.5], up/down 33/16 |
+| contested (15 questions) / easy (60) | 68.1% / 72.6% | 73.0% / 73.7% |
+| same winner when the pair order is swapped | 79.7% | 79.6% |
+
+- **Meets the SQLite guard** (at least −1.5), but the BigQuery part failed, so **`dc_rf` is not adopted**.
+  Production is unchanged.
+- On SQLite the judge gets slightly more single pairs right (+2.3 points, range just above zero), but the picks do
+  not change. On BigQuery the same measure does not move (−0.6). Showing results first is not a fix for the habit
+  of grading the SQL.
+- An interim read at 2 of 4 samples (22:40) gave −1.88 [−5.5, +1.5]. The full set gives +0.34. Reads on half the
+  samples move by about 2 points, so they are not reported as results.
+- The SQLite calls file is compressed on Babel (md5 `4b02e4a5`). The session exited by itself (STOP set,
+  `Requeue=0`).
+
+## 16. Where things are
 
 - **Data pipeline.** `build_bird_dataset.py`, `build_beaver_dataset.py`, `beaver_to_sqlite.py`,
   `beaver_gold_mysql.py`, `check_db_overlap.py`, `profile_traps.py`, `sql_mutations.py`,
@@ -1025,8 +1939,20 @@ needs one GPU per server instead of two.
   the Nov 18 ablations in `improve/` (round 2: `score_r2.py`, `score_16k.py`, `score_rerun.py`,
   `r2_movers.py`, `r2_16k_calls.py`, `fetch_r2.sh`); round 3 in `round3/` (`score_r3.py`, `facts/`).
 - **Production rule check (Nov 19).** `score_production_rule.py`; fresh calls in `results/prod_nov19/fetched/`, the
-  bf16 test's scorer in `results/prod_nov19/score_bf16.py`.
+  bf16 test's scorer in `nl2sql-v2/scripts/judge_scoring/score_bf16.py`.
 - **BigQuery label audits (Nov 18–19).** `bq_corrected_labels.py` (the 13 questions of Nov 18) and
   `bq_audit_labels.py` (all 204; verdicts, second checks and the corrected labels in
   `nl2sql-v2/research_notes/Spider2 Lite BigQuery full label audit/`); evidence packets in `results/bq17/audit/`.
-- **Results on Babel.** `/data/user_data/dpalagan/{judge-data,nl2sql-sel}/results/`.
+- **Pass@8 (Nov 26).** Tests 2 and 4 of the plan: `nl2sql-v2/scripts/judge_scoring/score_pass8f.sh`, `test4_headstart.py`
+  (`test4_out.txt`, `test4_votes1_out.txt`); rule `@H<x>` in `selection_eval.py` and `subpool_scores.py`;
+  `results/pass8_fix/` for test 1. `subpool_scores.py` (4-run pools inside 8-run pools, from the same samples),
+  `slurm/bq_pass8_pools.slurm`; `runset_evalset.py`, `runset_pools.slurm`, `bq_judge_pools.py` (`lanes_of`) and
+  `selection_eval.py` (BigQuery lanes named by run) read 8-lane sets. Scorers in `results/pass8/`, `results/pass8f/`
+  and `results/bq_pass8/`; error analysis in `results/pass8_anatomy/` (`anatomy8.py`, `rules8.py`,
+  `make_packets8.py`, `aggregate8.py`, `READER_BRIEF.md`; packets and readings under `sqlite/`; q36fe8 under `sqlite_fe8/` with `fe8_extra.py` and `support_headstart.py`; `--rule nov26` scores the Nov 26 rule).
+- **Scorers cited by path (moved Nov 30).** `nl2sql-v2/scripts/judge_scoring/`: `pool_losses.py`, `score_bf16.py`,
+  `score_pass8f.sh`, `e2e8.py`, `build_hybrid.py`, `test4_headstart.py`, `score_27b.py`, `score_v4.py`,
+  `v4fl_reasons.py`, `cross_judges.py` (27B against 35B), `score_rf.py`. They lived in `results/` (not tracked) and
+  give the same output from their new place. They still read their inputs from `results/`.
+- **Results on Babel.** `/data/user_data/dpalagan/{judge-data,nl2sql-sel}/results/`; pass@8 in `~/pass8`, `~/pass8f`,
+  `~/bq_pass8` and `~/judge-tmp/{pass8,pass8f,bq_pass8}`.

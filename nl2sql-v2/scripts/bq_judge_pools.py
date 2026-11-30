@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """judge_pools.py for Rohini's BigQuery pass@k runs: bigquery_passk_nov2026 (4 retries of the greedy
-failures + the greedy run) or bigquery_passk_nov2026_17 (4 lanes over all 204 questions; the layout is
-read from --base). Each lane's result is
+failures + the greedy run), bigquery_passk_nov2026_17 (4 lanes over all 204 questions), bigquery_pass8 or
+bigquery_finalpass8 (8 lanes over all 204; the layout is read from --base). Each lane's result is
 read from its trace (the preview of the submitted query) instead of re-executing the SQL on
 BigQuery, which bills per byte. The schema shown to the judge is the one in the agent's system
 prompt. Correctness comes from the run's recorded score (analysis only, never shown to the judge).
@@ -12,7 +12,7 @@ total row count, so one result shown at two lengths makes two groups; the judge 
 true shape, as in judge_pools.py.
 
 Usage (from nl2sql-v2/):
-    python scripts/bq_judge_pools.py --base <dir with 1_greedy_run_R, 2_retry_* or lane_k1..4> \\
+    python scripts/bq_judge_pools.py --base <dir with 1_greedy_run_R, 2_retry_*, lane_k1..4, pass8_k1..8 or final_pass8_k1..8> \\
         --questions bq_questions.jsonl --judge pairwise --judge-endpoint http://localhost:8765/v1 \\
         --judge-model QuantTrio/Qwen3.6-35B-A3B-AWQ --thinking --max-tokens 8192 \\
         --save-reasoning --pair-workers 4 --output pools/think35_bq.jsonl --resume
@@ -43,13 +43,20 @@ import select_answer
 RETRY_LANES = ["2_retry_1", "2_retry_2", "2_retry_3", "2_retry_4", "1_greedy_run_R"]
 # bigquery_passk_nov2026_17: four temperature-0.7 lanes over all 204 questions, no greedy run
 FULL_LANES = ["lane_k1", "lane_k2", "lane_k3", "lane_k4"]
+# bigquery_pass8 (Nov 26): eight lanes over all 204 questions, no greedy run
+PASS8_LANES = [f"pass8_k{i}" for i in range(1, 9)]
+# bigquery_finalpass8 (Nov 29): eight new lanes over all 204 questions, with Rohini's Nov 27 generation changes
+FINAL_PASS8_LANES = [f"final_pass8_k{i}" for i in range(1, 9)]
 SHOWING = re.compile(r"^\[showing (\d+) of (\d+) rows\]$")
 CAPPED = re.compile(r"^\[(showing \d+ rows; result exceeded|result truncated)")
 
 
 def lanes_of(base):
-    """A package's lane directories: the full pass@4 layout when it is there, else retries + greedy."""
-    return FULL_LANES if (Path(base) / FULL_LANES[0] / "all.csv").exists() else RETRY_LANES
+    """A package's lane directories: a pass@8 or the full pass@4 layout when it is there, else retries + greedy."""
+    for layout in (PASS8_LANES, FINAL_PASS8_LANES, FULL_LANES):
+        if (Path(base) / layout[0] / "all.csv").exists():
+            return layout
+    return RETRY_LANES
 
 
 def norm_sql(s):
@@ -204,15 +211,18 @@ def main():
                         info["error"] = str(e)[:160]
             if df is not None:
                 for gi, g in enumerate(groups):
-                    if g["rows"] == info["rows"] and equivalent(df, g["df"], True):
+                    if g["rows"] == info["rows"] and equivalent(df, g["key_df"], True):  # membership: first lane
                         g["lanes"].append(k)
                         if info["status"] == "submitted" and g["status"] != "submitted":
-                            g["sql"], g["status"] = sql, "submitted"
+                            # prefer a submitted SQL, and show its own output with it (Nov 26 fix: the
+                            # preview and containment used to stay the first lane's output)
+                            g["sql"], g["status"], g["df"] = sql, "submitted", df
+                            g["partial"] = info["rows"] > df.shape[0]
                         info["group"] = gi
                         break
                 else:
                     info["group"] = len(groups)
-                    groups.append({"df": df, "sql": sql, "status": info["status"], "lanes": [k],
+                    groups.append({"df": df, "key_df": df, "sql": sql, "status": info["status"], "lanes": [k],
                                    "rows": info["rows"], "partial": info["rows"] > df.shape[0]})
             lane_info.append(info)
 
@@ -265,7 +275,7 @@ def main():
                 judgments = [judge(a, b) for a, b in pairs]
 
         for g in groups:
-            del g["df"]
+            del g["df"], g["key_df"]
         out.write(json.dumps({"instance_id": iid, "lanes": lane_info, "groups": groups,
                               "contains": sorted(contains_map), "judgments": judgments}) + "\n")
         out.flush()

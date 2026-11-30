@@ -21,13 +21,14 @@ because the right answer is often the one only one lane found.
 
 ## How the judge works
 
-Production is `nl2sql-v2/scripts/select_answer.py --mode pairwise --thinking` (the `diff_cmp` prompt, two
-calls per ordered pair and the superset rule are the defaults; the last two since Nov 19):
+Production is `nl2sql-v2/scripts/select_answer.py --mode pairwise --thinking`. The defaults are the `diff_cmp`
+prompt, two calls per ordered pair for up to 4 runs and one for more (since Nov 26), the superset rule (since Nov 19)
+and a doubled majority head start (since Nov 26):
 
 1. Run each lane's SQL and group lanes whose results are equal (row order ignored, the scorer's
    normalisation). If all lanes agree, submit that result; no judge call is made.
-2. Judge every pair of distinct results in both presentation orders, twice per order (`--votes 2`; once
-   per order before Nov 19). The judge sees the
+2. Judge every pair of distinct results in both presentation orders: twice per order for up to 4 runs, once
+   for more runs (`--votes`; once per order before Nov 19, twice for any number Nov 19–26). The judge sees the
    question, the external document (first 8,000 characters), a schema overview, both SQL queries, the
    first 8 rows of each result with its full shape, and a comparison of the two full results computed
    by `result_compare.py` (shapes, which columns pair up, rows and values found on one side only).
@@ -37,7 +38,10 @@ calls per ordered pair and the superset rule are the defaults; the last two sinc
    columns are fine; missing rows or values are not; how the SQL is written is not a criterion).
 4. The judge reasons first (thinking on, temperature 0.6, up to 8,192 tokens) and replies with JSON
    naming the winner.
-5. Take the result with the most wins. Ties go to the result more lanes produced.
+5. Score each result: 2 × (its lanes − 1), plus, for each rival, the rival's lanes times the share of the
+   pair's calls (both orders) the result wins; a call with no verdict counts half. The top score wins; ties go
+   to the result more lanes produced. (Before Nov 26: the most wins, lanes only breaking ties;
+   `--unweighted`.)
 6. Superset rule: if another result holds every column of that result with the same rows, submit the
    widest such result instead. The scorer accepts extra columns, so the wider result is right whenever
    the winner is, unless the gold answer's row order counts and the wider result orders its rows
@@ -54,8 +58,9 @@ uv run python scripts/select_answer.py --mode pairwise --thinking \
 
 A question with 4 different results needs 24 judge calls (12 before Nov 19); questions where the lanes
 disagree and one is right need about 14 on average on SQLite. The calls of one question are sent at once
-(`--workers`, default 16), so asking twice adds judge compute but little waiting. `--votes 1
---no-superset-rule` gives the earlier production.
+(`--workers`, default 16), so asking twice adds judge compute but little waiting. With 8 runs a question
+can have up to 28 pairs, so one call per ordered pair keeps it at up to 56. `--votes 2 --unweighted` gives the
+production of Nov 19–26, and `--votes 1 --unweighted --no-superset-rule` the one before.
 
 ## Why it is built this way
 
@@ -83,6 +88,15 @@ disagree and one is right need about 14 on average on SQLite. The calls of one q
   the earlier BigQuery set, and +1.6, +0.5 and +2.7 on the SQLite run sets q36rg, q36e and q36x. Fresh
   samples drawn after the decision confirm it: +1.9, +0.2, +1.4, 0.0 and +2.1 on the same sets, +5.6 [+1.5,
   +10.6] in all ([judge_results.md](judge_results.md) §14). It doubles the judge calls.
+- **A doubled majority head start; one call per pair above 4 runs (adopted Nov 26).** Both were
+  pre-registered in [judge_results.md](judge_results.md) §15 and tested on run set q36fe8, whose judge errors
+  nobody had read.
+  - Doubling the head start gave +2.3 picks there (89.7 against 87.4, of 135), and +5.3 [+0.9, +10.2] over six
+    sets (948 questions). It mostly helps when the majority answer is right and the judge would have
+    overturned it.
+  - Asking once instead of twice with 8 runs halves the calls and changed the score on the three 8-run sets by
+    −0.1, −0.1 and +0.8 with the old head start, and +0.1, −0.4 and −0.5 with the doubled one (pass bar: −1.0).
+  - These are small gains. Most of the judge's loss comes from comparisons it gets wrong every time (§15).
 - **An untuned model.** Six fine-tuning recipes (SFT, DPO, letter-only training; at most 2,644
   examples over 1,814 practice pairs from non-Spider2 databases) never beat the untuned thinking judge
   on Spider2. The practice data
@@ -248,14 +262,15 @@ asked for +2.0).
    `slurm/runset_pools.slurm` for steps 1–3 on new SQLite run sets). Prompt variants live in
    `judge_prompts.py`.
 5. Score: `selection_eval.py score --evalset ... --judge NAME@U@V2=calls.jsonl --ref <baseline>` prints
-   exp1 per set and stratum with paired question bootstraps. `@U@V2` scores a run that asks every pair
-   twice and applies the superset rule, as production does; `NAME=` without suffixes gives the one-call
-   numbers of the earlier records.
+   exp1 per set and stratum with paired question bootstraps. Production is `@U@V2@H2` for 4 runs (asks every
+   pair twice, superset rule, doubled head start) and `@U@H2` for 8 runs; `@U@V2` is the rule scored as
+   production Nov 19–26, and `NAME=` without suffixes gives the one-call numbers of the earlier records.
 
 exp1 is the exact expected accuracy of one run: each ordered pair has 4 sampled verdicts, and every
-combination of one verdict per pair (with `@V2`, of two verdicts per pair, averaged) is weighed. A missing verdict counts as 0.5. The
-evaluation counts each lane in the round-robin, which differs from production's win count by under 1
-pick per stratum. Before testing a change, fix the measure and the pass bar in writing, keep part of
+combination of one verdict per pair (with `@V2`, of two verdicts per pair, averaged) is weighed. A missing verdict counts as 0.5. Before Nov 26
+the evaluation counted each lane in the round-robin, which differed from production's win count by under 1
+pick per stratum; since Nov 26 production uses the same score (`round_robin_pick` in `select_answer.py`,
+checked against `selection_eval.py` on 3,000 random pools). Before testing a change, fix the measure and the pass bar in writing, keep part of
 the data unread, and compare against a fresh run of the baseline: comparisons picked out by the
 baseline's own samples drift back toward the average on any rerun. On preemptible GPUs, calls in flight
 when a job is stopped are drawn again, and those are mostly the long ones; `rejudge_pools.py` logs every

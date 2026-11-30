@@ -148,6 +148,19 @@ BRIEF = """
 Keep your reasoning short: go through the steps once, a line or two per point, do not re-check \
 points already settled, and answer as soon as the decision is clear."""
 
+# Nov 28, from the readings of the 35B's and the 27B's SQLite q36fe8 errors (judge_results.md §15): results that
+# differ only in form (21 comparisons over both judges; every SQLite gold with dates writes YYYY-MM-DD, as do 30 of
+# 31 BigQuery golds), and favouring the longer query (P(right) 0.73 vs 0.90 for the 27B, 0.60 vs 0.81 for the 35B,
+# when the right answer has the shorter SQL; local274's FIFO). dc_fl is diff_cmp plus both rules.
+FORM_RULE = """
+- Form: when the two results hold the same values and differ only in how they are written, prefer \
+dates written as YYYY-MM-DD, plain numbers rather than numbers inside text ('1', not 'Tier 1'), and a \
+full name in one column when the question asks for a name."""
+
+LENGTH_RULE = """
+- A longer query, more steps, or using a method the question names (such as FIFO) is not evidence \
+that a result is right; judge what each step does to the result."""
+
 VARIANTS = {
     "base": {"template": PAIRWISE_PROMPT},
     "rules": {"template": _HEAD + ASK_RULES + "\n\n" + RULES + _REPLY},
@@ -171,6 +184,8 @@ VARIANTS = {
     # identifying columns, special codes and flags, units, time precision; rejudge_pools.py --facts). Spider2
     # prompts are unchanged.
     "dc_facts": {"template": _HEAD + COMPARISON + _DIFF_CMP + "\n\n" + RULES + _REPLY, "context": {"facts": True}},
+    # Nov 28: diff_cmp plus the form and length rules (run with the version 4 comparisons)
+    "dc_fl": {"template": _HEAD + COMPARISON + _DIFF_CMP + "\n\n" + RULES + FORM_RULE + LENGTH_RULE + _REPLY},
 }
 
 # Round 3 listwise judge (listwise_pools.py): every distinct result of a question in one call, for questions

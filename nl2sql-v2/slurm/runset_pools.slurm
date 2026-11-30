@@ -1,8 +1,10 @@
 #!/bin/bash
 # Selection-eval pools for Spider2 run sets added after the Nov 12 eval set (Nov 18: Sandeep's q36e and
-# q36x, 4 lanes each). CPU only. Steps, each resumable:
-#   1. install the staged judge scripts (~/judge-code-staging/runsets/) into judge-code, originals kept as
-#      *.bak_nov18;
+# q36x, 4 lanes each). CPU only. A run set's lanes are $R/csv/<rs>_pass4_k{1..4}.csv, or the comma-separated
+# CSV paths in $R/csv/<rs>.runs when that file exists (Nov 26: q36ex8, the 8 lanes of q36e and q36x).
+# Steps, each resumable:
+#   1. install the staged judge scripts (~/judge-code-staging/$STAGE/*.py) into judge-code, originals kept
+#      as *.bak_$STAGE;
 #   2. judge_pools.py --no-judge: every lane's SQL re-run as the reference pools ran it, equal results
 #      grouped, groups labelled by the scorer (12 shards per run set);
 #   3. runset_evalset.py: the eval set, halves from the Nov 12 split by database, plus a label check;
@@ -12,6 +14,9 @@
 # jev_variants.slurm (27B: EVALSET, COMPARISONS, REF_PREFIX=groups/sp, OUT, LOG).
 #
 #   sbatch --partition=lilab --qos=lilab_qos --exclude=babel-w9-28 ~/slurm/runset_pools.slurm
+#   sbatch --partition=preempt --qos=preempt_cpu_qos --export=ALL,R=$HOME/pass8,RUNSETS=q36ex8,STAGE=pass8 \
+#       ~/slurm/runset_pools.slurm                                                      (pass@8, Nov 26)
+# (preempt_qos requires at least one GPU and a CPU-only job under it is cancelled; use preempt_cpu_qos)
 #
 #SBATCH --job-name=runset_pools
 #SBATCH --cpus-per-task=16
@@ -25,29 +30,37 @@ M=$U/nl2sql-databao                     # benchmark venv, Spider2 DBs and gold
 W=$U/nl2sql-sel
 R=${R:-$HOME/runsets}                   # inputs (csv/) and outputs, readable from the login node
 RUNSETS=${RUNSETS:-q36e q36x}
+STAGE=${STAGE:-runsets}
 PREFIX=groups/sp
 C=$U/judge-code/nl2sql-v2
 PY=$M/nl2sql-v2/.venv/bin/python
 export NL2SQL_DATA_ROOT=$M
 log() { echo "[$(date -Is)] $*"; }
-log "node=$(hostname) job=$SLURM_JOB_ID runsets=$RUNSETS"
+log "node=$(hostname) job=$SLURM_JOB_ID runsets=$RUNSETS stage=$STAGE"
 
-for f in judge_pools.py runset_evalset.py selection_eval.py rejudge_pools.py build_compare_cache.py \
-         result_compare.py judge_prompts.py; do
-    [ -e "$C/scripts/$f" ] && [ ! -e "$C/scripts/$f.bak_nov18" ] && cp -p "$C/scripts/$f" "$C/scripts/$f.bak_nov18"
-    cp ~/judge-code-staging/runsets/$f "$C/scripts/$f.tmp.$$" && mv -f "$C/scripts/$f.tmp.$$" "$C/scripts/$f" || exit 1
+for s in ~/judge-code-staging/$STAGE/*.py; do
+    f=$(basename "$s")
+    [ -e "$C/scripts/$f" ] && [ ! -e "$C/scripts/$f.bak_$STAGE" ] && cp -p "$C/scripts/$f" "$C/scripts/$f.bak_$STAGE"
+    cp "$s" "$C/scripts/$f.tmp.$$" && mv -f "$C/scripts/$f.tmp.$$" "$C/scripts/$f" || exit 1
+    md5sum "$C/scripts/$f"
 done
-md5sum "$C"/scripts/{judge_pools,runset_evalset,selection_eval,rejudge_pools,build_compare_cache,result_compare,judge_prompts}.py
 cd "$C" || exit 1
 mkdir -p "$W/results/pools/groups" "$R/pools" "$R/logs" "$R/cmp"
 
 PIDS=()
-for rs in $RUNSETS; do for k in $(seq 0 11); do
-    "$PY" scripts/judge_pools.py --no-judge --shard "$k/12" --resume \
-        --runs "$R/csv/${rs}_pass4_k1.csv,$R/csv/${rs}_pass4_k2.csv,$R/csv/${rs}_pass4_k3.csv,$R/csv/${rs}_pass4_k4.csv" \
-        --output "$W/results/pools/${PREFIX}_${rs}_n12_s$k.jsonl" > "$R/logs/pools_${rs}_s$k.log" 2>&1 &
-    PIDS+=($!)
-done; done
+for rs in $RUNSETS; do
+    if [ -e "$R/csv/$rs.runs" ]; then
+        runs=$(tr -d ' \n' < "$R/csv/$rs.runs")
+    else
+        runs="$R/csv/${rs}_pass4_k1.csv,$R/csv/${rs}_pass4_k2.csv,$R/csv/${rs}_pass4_k3.csv,$R/csv/${rs}_pass4_k4.csv"
+    fi
+    log "$rs lanes: $runs"
+    for k in $(seq 0 11); do
+        "$PY" scripts/judge_pools.py --no-judge --shard "$k/12" --resume --runs "$runs" \
+            --output "$W/results/pools/${PREFIX}_${rs}_n12_s$k.jsonl" > "$R/logs/pools_${rs}_s$k.log" 2>&1 &
+        PIDS+=($!)
+    done
+done
 fail=0
 for p in "${PIDS[@]}"; do wait "$p" || fail=$((fail+1)); done
 log "pool shards finished, $fail failed"

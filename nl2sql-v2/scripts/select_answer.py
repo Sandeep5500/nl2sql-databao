@@ -3,8 +3,10 @@
 result, majority-vote, and let a judge model pick among the distinct clusters
 (DivSkill-style dedup+judge).
 
-Production (since 2026-11-19) is --mode pairwise --thinking with the defaults: the diff_cmp
-prompt, every ordered pair judged twice (--votes 2), then the superset rule (documents/judge.md).
+Production is --mode pairwise --thinking with the defaults: the diff_cmp prompt; every ordered
+pair judged twice for up to 4 runs, once for more (since 2026-11-26); a lane-weighted round robin
+with a doubled majority head start (since 2026-11-26; before it, plain win counts); then the
+superset rule (documents/judge.md, documents/judge_results.md §15).
 
 Usage (from nl2sql-v2/):
     uv run python scripts/select_answer.py --mode pairwise --thinking \
@@ -164,6 +166,25 @@ def superset_pick(clusters, pick):
     sup = [k for k, cl in enumerate(clusters)
            if k != pick and small.shape[0] > 0 and contains(cl["df"], small)]
     return max(sup, key=lambda k: (clusters[k]["df"].shape[1], clusters[k]["votes"], -k)) if sup else pick
+
+
+def round_robin_pick(n, calls, winners, votes, head_start=2.0, unweighted=False):
+    """(pick, scores) for pairwise mode. n: each cluster's run count; calls: (a, b) per judge call, a
+    shown first, `votes` calls per ordered pair; winners: the cluster each call chose (None: no verdict).
+    Default (adopted 2026-11-26, documents/judge_results.md section 15 test 4; selection_eval.py rule
+    @H<x>): a lane-weighted round robin with a majority head start, score[k] = head_start * (n_k - 1)
+    + sum over y of n_y * v(k, y), v(k, y) being k's share of the calls on the pair in both orders (a
+    call with no verdict counts half). unweighted: the scoring before 2026-11-26, each cluster's win
+    count. Ties go to more runs, then the earlier cluster."""
+    if unweighted:
+        st = [float(winners.count(k)) for k in range(len(n))]
+    else:
+        st = [head_start * (x - 1.0) for x in n]
+        for (a, b), w in zip(calls, winners):
+            v = 0.5 if w is None else float(w == a)
+            st[a] += n[b] * v / votes
+            st[b] += n[a] * (1 - v) / votes
+    return max(range(len(n)), key=lambda k: (st[k], n[k], -k)), st
 
 
 def result_preview(df, rows=8):
@@ -339,10 +360,16 @@ def main():
                          "and the judge picks with its result (no vote counts shown); "
                          "pairwise_probe = pairwise round-robin where each ordered pair "
                          "gets its own SQL check")
-    ap.add_argument("--votes", type=int, default=2,
-                    help="pairwise mode: judge calls per ordered pair, each counted as a win. 2 (ask "
-                         "twice) was adopted on 2026-11-19 with the superset rule (documents/judge.md); "
-                         "1 is the earlier production")
+    ap.add_argument("--votes", type=int, default=None,
+                    help="pairwise mode: judge calls per ordered pair. Default (2026-11-26): 2 (ask twice, "
+                         "adopted 2026-11-19) for up to 4 runs, 1 (ask once) for more runs, where asking "
+                         "twice gained nothing (documents/judge_results.md §15 test 2)")
+    ap.add_argument("--head-start", type=float, default=2.0,
+                    help="pairwise mode: weight of a cluster's own runs in its score, H * (runs - 1). "
+                         "2 since 2026-11-26 (§15 test 4); 1 is the rule scored as production Nov 19-26")
+    ap.add_argument("--unweighted", action="store_true",
+                    help="pairwise mode: the scoring before 2026-11-26 (each cluster's win count, run "
+                         "counts only break ties); ignores --head-start")
     ap.add_argument("--no-superset-rule", dest="superset_rule", action="store_false",
                     help="submit the judge's pick as it is. By default (since 2026-11-19) a cluster whose "
                          "result holds every column of the pick's result with the same rows replaces it "
@@ -350,6 +377,8 @@ def main():
     ap.add_argument("--workers", type=int, default=16,
                     help="pairwise mode: judge calls of one question sent at once (1 = one at a time)")
     args = ap.parse_args()
+    if args.votes is None:
+        args.votes = 2 if len(args.runs.split(",")) <= 4 else 1
     if args.votes < 1 or args.workers < 1:
         raise SystemExit("--votes and --workers must be at least 1")
     global THINKING
@@ -479,9 +508,10 @@ def main():
 
             with ThreadPoolExecutor(args.workers) as ex:
                 winners = list(ex.map(winner, calls))
-            wins = [winners.count(k) for k in range(len(clusters))]
-            pick = max(range(len(clusters)), key=lambda k: (wins[k], clusters[k]["votes"]))
-            reason = f"round-robin wins={wins} failed={winners.count(None)}/{len(calls)}"
+            pick, st = round_robin_pick([cl["votes"] for cl in clusters], [c[:2] for c in calls], winners,
+                                        args.votes, args.head_start, args.unweighted)
+            reason = (f"round-robin {'wins' if args.unweighted else 'scores'}={[round(x, 2) for x in st]} "
+                      f"failed={winners.count(None)}/{len(calls)}")
         else:
             cand_txt = "\n\n".join(
                 f"--- Candidate {i + 1} (votes: {cl['votes']}) ---\nSQL:\n{cl['sql']}\n"

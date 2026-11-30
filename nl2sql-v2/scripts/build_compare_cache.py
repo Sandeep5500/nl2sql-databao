@@ -26,6 +26,8 @@ import json
 import sys
 from pathlib import Path
 
+import pandas as pd
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -54,6 +56,41 @@ def reproduces(df, g, rows=None):
     return all(r in have for r in shown)
 
 
+def full_frame(df, g):
+    """The full result to compare for a stored group (--cmp-version 4, Nov 28), else None:
+    - the stored preview itself when it shows every row: it is exactly what the judge saw, so a re-run that
+      differs only in float digits, column names or how ties fell still compares the judge's rows;
+    - else the re-run df when it reproduces the group (reproduces()), or when it has the stored shape and
+      header and every stored preview row matches one of its rows within the scorer's tolerance (float digits
+      differ when SQLite sums in another order)."""
+    from result_compare import _same
+    shown, header = preview_rows(g["preview"])
+    if header and len(shown) == g["rows"]:
+        try:
+            p = pd.read_csv(io.StringIO("\n".join([header] + shown)))
+        except Exception:
+            p = None
+        if p is not None and p.shape == (g["rows"], g["cols"]):
+            return p
+    if df is None:
+        return None
+    if reproduces(df, g):
+        return df
+    if df.shape != (g["rows"], g["cols"]) or not header:
+        return None
+    try:
+        p = pd.read_csv(io.StringIO("\n".join([header] + shown)))
+    except Exception:
+        return None
+    if list(map(str, p.columns)) != list(map(str, df.columns)):
+        return None
+    rows = [tuple(r) for r in df.itertuples(index=False)]
+    for r in p.itertuples(index=False):
+        if not any(all(_same(x, y) for x, y in zip(r, s)) for s in rows):
+            return None
+    return df
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--evalset", required=True)
@@ -66,7 +103,7 @@ def main():
     ap.add_argument("--sqlite-dir", help="override nl2sql.config.SQLITE_DIR (local tests)")
     ap.add_argument("--shard", help="k/n: every n-th pool starting at k")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--cmp-version", type=int, default=2, help="result_compare version (3: BigQuery ablation, Nov 18)")
+    ap.add_argument("--cmp-version", type=int, default=2, help="result_compare version (3: BigQuery ablation, Nov 18; 4: Nov 28 fixes, and full_frame for Spider2)")
     args = ap.parse_args()
 
     from rejudge_pools import load_reference
@@ -106,7 +143,11 @@ def main():
                         print(f"{k} group {a}: {str(ex)[:100]}", flush=True)
                         by_sql[sk] = None
                 df = by_sql[sk]
-                full[(k, a)] = (df, df.shape[0], False) if df is not None and reproduces(df, g) else None
+                if args.cmp_version >= 4:
+                    f = full_frame(df, g)
+                    full[(k, a)] = None if f is None else (f, f.shape[0], False)
+                else:
+                    full[(k, a)] = (df, df.shape[0], False) if df is not None and reproduces(df, g) else None
         for d in dbs.values():
             d.close()
     if bq:

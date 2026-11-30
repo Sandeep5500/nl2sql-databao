@@ -128,15 +128,17 @@ def main():
                     info["error"] = str(e)[:160]
             if df is not None:
                 for gi, g in enumerate(groups):
-                    if equivalent(df, g["df"], True):
+                    if equivalent(df, g["key_df"], True):  # membership: the group's first lane, as before
                         g["lanes"].append(k)
                         if info["status"] == "submitted" and g["status"] != "submitted":
-                            g["sql"], g["status"] = sql, "submitted"  # prefer a submitted SQL
+                            # prefer a submitted SQL, and show its own result with it (Nov 26 fix: the
+                            # preview, label and containment used to stay the first lane's result)
+                            g["sql"], g["status"], g["df"] = sql, "submitted", df
                         info["group"] = gi
                         break
                 else:
                     info["group"] = len(groups)
-                    groups.append({"df": df, "sql": sql, "status": info["status"], "lanes": [k]})
+                    groups.append({"df": df, "key_df": df, "sql": sql, "status": info["status"], "lanes": [k]})
             lane_info.append(info)
 
         for gi, g in enumerate(groups):
@@ -189,7 +191,7 @@ def main():
                 judgments = [judge(a, b) for a, b in pairs]
 
         for g in groups:
-            del g["df"]
+            del g["df"], g["key_df"]
         out.write(json.dumps({"instance_id": iid, "lanes": lane_info, "groups": groups,
                               "contains": sorted(contains_map), "judgments": judgments}) + "\n")
         out.flush()

@@ -15,6 +15,8 @@
 # preempt copies once its servers answer, before it writes anything.
 # EVALSET, BQ_POOLS, BQ_BASE, BQ_QUESTIONS, QUEUE and LOG point a session at another eval set (the
 # full BigQuery pass@4, Nov 17); its arm files then add --bq-ref-prefix and --comparisons.
+# An arm file may also name its own --evalset, --bq-pools, --bq-base and --bq-questions (they override the
+# session's), so one session can run arms on different eval sets.
 # MODEL serves another checkpoint (default the AWQ judge), TP=2 serves it as one engine over both GPUs
 # (port 8765 only; for the bf16 35B, Nov 19). A TP=2 session checks the GPUs first (gpu_preflight.py;
 # split bf16 models computed garbage on some allocations on Nov 13), and every session sends one
@@ -51,6 +53,22 @@ log "node=$(hostname) job=$SLURM_JOB_ID partition=$SLURM_JOB_PARTITION gpus=${CU
 if [ "$SLURM_JOB_PARTITION" != lilab ] && \
         [ -n "$(squeue -h -u "$USER" -n "$SLURM_JOB_NAME" -p lilab -t RUNNING -o %i)" ]; then
     log "a lilab session is running; exiting"; exit 0
+fi
+# A finished session can come back: on Nov 28-29 both 35B sessions were marked PREEMPTED in the second they exited
+# (batch step exit 0) and were requeued. A copy that starts with every arm done and STOP set exits here, before it
+# starts the servers, and turns off its own requeue so it does not come back again.
+queue_finished() {
+    local f
+    [ -e "$Q/STOP" ] || return 1
+    for f in "$Q"/*.args "$Q"/*.lw; do
+        [ -e "$f" ] || continue
+        [ -e "$f.done" ] || return 1
+    done
+}
+if queue_finished; then
+    log "queue already finished (every arm done, STOP set); exiting without starting the servers"
+    scontrol update JobId="$SLURM_JOB_ID" Requeue=0
+    exit 0
 fi
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
 module load cuda-12.1 2>/dev/null || true
@@ -134,16 +152,18 @@ while true; do
         [ "${f##*.}" = lw ] && script=scripts/listwise_pools.py
         log "arm $name: start"
         # shellcheck disable=SC2046
-        "$PY" "$script" $(cat "$f") --evalset "$EV" \
+        # the arm's arguments come last, so an arm file can point at its own eval set (--evalset, --bq-pools,
+        # --bq-base, --bq-questions): the last occurrence wins. Nov 29: one session judged SQLite and BigQuery arms.
+        "$PY" "$script" --evalset "$EV" \
             --pools "$W/results/pools" --bq-pools "$BQP" --bq-base "$BQB" \
             --bq-questions "$BQQ" --judge-model "$MODEL" \
-            --judge-endpoint "$EPS" --resume \
+            --judge-endpoint "$EPS" --resume $(cat "$f") \
             >> "$LOG/$name.log" 2>&1
         rc=$?
-        left=$("$PY" "$script" $(cat "$f") --evalset "$EV" \
+        left=$("$PY" "$script" --evalset "$EV" \
             --pools "$W/results/pools" --bq-pools "$BQP" --bq-base "$BQB" \
             --bq-questions "$BQQ" --judge-model "$MODEL" \
-            --judge-endpoint "http://localhost:${PORTS[0]}/v1" --resume --count-only 2>/dev/null)
+            --judge-endpoint "http://localhost:${PORTS[0]}/v1" --resume $(cat "$f") --count-only 2>/dev/null)
         log "arm $name: exit $rc, calls left: ${left:-?}"
         [ "$rc" = 0 ] && [ "${left:-1}" = 0 ] && touch "$f.done"
         # calls that keep failing on every server (retry records): give up after two passes without progress
@@ -158,6 +178,7 @@ while true; do
         if [ -e "$Q/STOP" ]; then
             log "queue empty and STOP set; exiting"
             scancel -u "$USER" -n "$SLURM_JOB_NAME" -t PENDING   # copies of this session still queued
+            scontrol update JobId="$SLURM_JOB_ID" Requeue=0     # see queue_finished above: no requeue at exit
             exit 0
         fi
         sleep 300
